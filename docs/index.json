@@ -1,0 +1,74 @@
+{
+  "format": 1,
+  "title": {
+    "en": "DSH server monitor",
+    "zh": "DSH 服务器监控"
+  },
+  "description": {
+    "en": "Watch the Linux server your DSH runs on and get told which service caused the spike.",
+    "zh": "监控 DSH 所在服务器，超阈值时告诉你是哪个服务导致的。"
+  },
+  "metadata": {
+    "keywords": [
+      "dsh",
+      "dsh-plugin",
+      "monitoring",
+      "server",
+      "cpu",
+      "gpu",
+      "alert"
+    ]
+  },
+  "plugins": [
+    {
+      "name": "dsh-server-monitor",
+      "title": {
+        "en": "Server monitor",
+        "zh": "服务器监控"
+      },
+      "description": {
+        "en": "Monitors the CPU, memory, GPU, disk and network of the server DSH runs on. When a threshold is breached it names the container, systemd service or process responsible and pushes an alert through DSH-IM. Works right after installation.",
+        "zh": "监控 DSH 所在服务器的 CPU、内存、GPU、磁盘与网络。超阈值时自动定位到具体的容器、systemd 服务或进程，并通过 DSH-IM 推送告警。装好即用。"
+      },
+      "icon": "icons/dsh-server-monitor.png",
+      "author": "xdlg93",
+      "homepage": "https://github.com/xdlg93/dsh-server-monitor#readme",
+      "repository": {
+        "url": "https://github.com/xdlg93/dsh-server-monitor"
+      },
+      "metadata": {
+        "keywords": [
+          "deepseek-harness",
+          "dsh",
+          "dsh-plugin",
+          "monitoring",
+          "server-monitoring",
+          "observability",
+          "cpu",
+          "memory",
+          "gpu",
+          "disk",
+          "network",
+          "alerting",
+          "cgroup"
+        ]
+      },
+      "versions": [
+        {
+          "version": "0.0.1",
+          "publishTimestamp": 1796130659,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xdlg93/dsh-server-monitor",
+            "commit": "742526e24b53fd16a348f9bf3d400991def4d250"
+          },
+          "engines": {
+            "dsh": "^0.2.3-alpha.2"
+          },
+          "tgz": "https://xdlg93.github.io/dsh-server-monitor/pkg/dsh-server-monitor-0.0.1.tgz",
+          "tgzSha256": "c5b4473d28a539c20c4a19239342eba7dd77e46d7eb51554b6e58cd3204f36b2"
+        }
+      ]
+    }
+  ]
+}
