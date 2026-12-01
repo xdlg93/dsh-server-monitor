@@ -1,0 +1,583 @@
+/**
+ * dsh-server-monitor —— 装好即自动监控所在服务器的 DSH 插件。
+ *
+ * 它做三件事：
+ *   1. 在 Host 进程内每 60 秒采集一次指标（CPU/内存/GPU/磁盘/网络）
+ *   2. 超阈值时自动归因到具体服务或容器，并通过 DSH-IM 推送
+ *   3. 提供侧边栏看板与两个 Agent 工具
+ *
+ * 零配置启动：首次运行自动在 $DSH_HOME/dsh-server-monitor/ 建目录、
+ * 写默认配置。用户只需在设置里挑一个推送目标。
+ */
+
+import { readFile, writeFile, mkdir, readdir, stat } from 'node:fs/promises'
+import { join } from 'node:path'
+import { homedir, hostname } from 'node:os'
+import z from '@deepseek-ai/schemastery'
+
+import { Sampler } from './src/sampler.js'
+import { probeCapabilities } from './src/collector.js'
+import * as A from './src/alert.js'
+
+export const name = 'dsh-server-monitor'
+
+export const inject = ['webServer', 'tools', 'timer']
+
+export const Config = z.object({
+  dataDir: z.string().default(''),
+  intervalSeconds: z.number().default(60),
+  sampleWindowSeconds: z.number().default(1),
+  host: z.string().default(''),
+  enableGpu: z.boolean().default(true),
+  enableDocker: z.boolean().default(true),
+  enablePss: z.boolean().default(true),
+  alert: z.object({
+    enabled: z.boolean().default(true),
+    botId: z.string().default(''),
+    targetId: z.string().default(''),
+    format: z.string().default('plain'),
+    forSamples: z.number().default(5),
+    hysteresisPct: z.number().default(5),
+    dailyLimit: z.number().default(0),
+    cooldownMinutes: z.number().default(120),
+    notifyRecovery: z.boolean().default(false),
+  }),
+  storage: z.object({
+    metricsRetentionDays: z.number().default(14),
+    incidentsRetentionDays: z.number().default(90),
+    logMaxBytes: z.number().default(10 * 1024 * 1024),
+    logKeep: z.number().default(5),
+  }),
+})
+
+const ROUTE_PREFIX = '/api/dsh-server-monitor'
+const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
+
+function json(res, status, value) {
+  if (res.destroyed || res.writableEnded) return
+  const body = JSON.stringify(value)
+  res.writeHead(status, {
+    'cache-control': 'no-store',
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': String(Buffer.byteLength(body)),
+  })
+  res.end(body)
+}
+
+function isLoopback(req) {
+  const addr = req?.socket?.remoteAddress
+  return typeof addr === 'string' && LOOPBACK.has(addr)
+}
+
+/** 解析 DSH 配置里的字段（schemastery 的字段可能是 live accessor）。 */
+function live(config, key, fallback) {
+  const v = config?.[key]
+  const raw = v !== null && typeof v === 'object' && typeof v.get === 'function' ? v.get() : v
+  return raw === undefined || raw === null || raw === '' ? fallback : raw
+}
+
+/** 把配置整理成告警引擎认识的形状。 */
+function alertConfigOf(config) {
+  return {
+    alert: {
+      enabled: live(config, 'alert', {})?.enabled ?? true,
+      for_samples: live(config, 'alert', {})?.forSamples ?? 5,
+      hysteresis_pct: live(config, 'alert', {})?.hysteresisPct ?? 5,
+      cooldown_minutes: live(config, 'alert', {})?.cooldownMinutes ?? 120,
+      daily_limit: live(config, 'alert', {})?.dailyLimit ?? 0,
+      notify_recovery: live(config, 'alert', {})?.notifyRecovery ?? false,
+    },
+    thresholds: undefined,  // 用引擎默认值
+  }
+}
+
+export async function apply(ctx, config) {
+  // ------------------------------------------------------------------
+  // 路径与配置初始化
+  // ------------------------------------------------------------------
+  const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')
+  const dataDir = live(config, 'dataDir', '') || join(dshHome, 'dsh-server-monitor')
+  const hostName = live(config, 'host', '') || hostname()
+  const intervalSec = Math.max(10, Number(live(config, 'intervalSeconds', 60)))
+  const windowSec = Math.max(0.2, Number(live(config, 'sampleWindowSeconds', 1)))
+
+  await mkdir(join(dataDir, 'metrics'), { recursive: true })
+  await mkdir(join(dataDir, 'incidents'), { recursive: true })
+
+  // 阈值文件：用户可以在看板里改，也可以直接编辑
+  const thresholdsPath = join(dataDir, 'thresholds.json')
+  let thresholds = A.DEFAULT_THRESHOLDS
+  try {
+    thresholds = { ...A.DEFAULT_THRESHOLDS, ...JSON.parse(await readFile(thresholdsPath, 'utf8')) }
+  } catch {
+    await writeFile(thresholdsPath, JSON.stringify(A.DEFAULT_THRESHOLDS, null, 2), 'utf8').catch(() => {})
+  }
+
+  // 推送目标：看板里选好后写这里，优先于 cordis.patch.yml 的 config
+  const settingsPath = join(dataDir, 'settings.json')
+  let settings = {}
+  try {
+    settings = JSON.parse(await readFile(settingsPath, 'utf8'))
+  } catch {
+    settings = {}
+  }
+  async function saveSettings(next) {
+    settings = { ...settings, ...next }
+    await writeFile(settingsPath, JSON.stringify(settings, null, 2), 'utf8')
+  }
+
+  // ------------------------------------------------------------------
+  // 能力探测
+  // ------------------------------------------------------------------
+  const cap = await probeCapabilities()
+  if (!live(config, 'enableGpu', true)) cap.nvidia = false
+  if (!live(config, 'enableDocker', true)) cap.docker = false
+
+  ctx.logger?.info?.(
+    'dsh-server-monitor: %d 核, GPU=%s, Docker=%s, 数据目录 %s',
+    cap.ncpu, cap.nvidia ? 'yes' : 'no', cap.docker ? 'yes' : 'no', dataDir,
+  )
+
+  // ------------------------------------------------------------------
+  // 采集循环
+  // ------------------------------------------------------------------
+  const sampler = new Sampler(cap)
+  let running = false
+  let lastRecord = null
+  let lastError = null
+
+  /**
+   * 取 DSH-IM 服务。
+   *
+   * dshIm 是 dsh-im 插件在运行时用 ctx.provide() 注册的，不是静态 Service，
+   * 所以不能写进 inject 数组，只能通过 ctx.get() 可选获取。
+   * 拿不到就说明 DSH-IM 没装或没启用，此时跳过推送但不影响采集。
+   */
+  function dshImService() {
+    try {
+      return ctx.get('dshIm') ?? null
+    } catch {
+      return null
+    }
+  }
+
+  async function writeMetrics(rec) {
+    const d = new Date()
+    const p = (n) => String(n).padStart(2, '0')
+    const day = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+    const { appendFile } = await import('node:fs/promises')
+    await appendFile(
+      join(dataDir, 'metrics', `metrics-${day}.jsonl`),
+      `${JSON.stringify(rec)}\n`,
+      'utf8',
+    )
+  }
+
+  async function pushMessage(text, rec) {
+    const alertCfg = live(config, 'alert', {}) || {}
+    // 看板里保存的目标优先于 cordis.patch.yml 的 config
+    const botId = settings.botId || alertCfg.botId
+    const targetId = settings.targetId || alertCfg.targetId
+    if (!botId || !targetId) {
+      return { status: 'skipped', reason: '未配置推送目标（botId/targetId）' }
+    }
+    const dshIm = dshImService()
+    if (!dshIm) {
+      return { status: 'skipped', reason: 'DSH-IM 插件未安装或未启用' }
+    }
+    try {
+      const result = await dshIm.send(botId, targetId, text, {
+        format: alertCfg.format === 'markdown' ? 'markdown' : 'plain',
+      })
+      if (result?.sent === true) return { status: 'sent' }
+      if (result?.queued === true) {
+        return { status: 'queued', reason: result.reason || '会话过期，已入队' }
+      }
+      return { status: 'failed', reason: '投递未返回成功' }
+    } catch (e) {
+      return { status: 'failed', reason: String(e?.code || e?.message || e) }
+    }
+  }
+
+  async function tick() {
+    if (running) return
+    running = true
+    try {
+      await sampler.snapshot()
+      await new Promise((r) => setTimeout(r, windowSec * 1000))
+      const rec = await sampler.sample({
+        host: hostName,
+        pss: live(config, 'enablePss', true),
+      })
+      lastRecord = rec
+      lastError = null
+      await writeMetrics(rec)
+
+      const state = await A.loadState(dataDir)
+
+      // TCP 重传率走滑动窗口，写进记录供判定使用
+      const rt = A.rollingRetrans(state, rec.net?.tcp)
+      if (rec.net?.tcp) rec.net.tcp.retrans_pct = rt
+
+      const cfg = alertConfigOf(config)
+      cfg.thresholds = thresholds
+      const { firing, recovered } = A.evaluate(rec, cfg, state)
+
+      for (const r of recovered) {
+        await A.appendLog(dataDir, `${new Date().toISOString()}  RECOVER  ${r.key} value=${r.value}`)
+      }
+
+      if (firing.length && (cfg.alert.enabled ?? true)) {
+        const attrs = {}
+        const paths = {}
+        const context = {
+          oom: [],
+          containers: rec.containers || [],
+          top_procs: rec.attr?.top_procs || [],
+        }
+        for (const a of firing) {
+          attrs[a.key] = A.attribute(rec, a.key)
+          try {
+            paths[a.key] = await A.writeIncident(dataDir, rec, a, attrs[a.key], context)
+          } catch {
+            paths[a.key] = null
+          }
+        }
+
+        // 每日上限
+        const limit = Number(cfg.alert.daily_limit ?? 0)
+        const today = new Date().toISOString().slice(0, 10)
+        const sentToday = (state.push_log || []).filter(
+          (p) => p.day === today && p.status === 'sent',
+        ).length
+
+        let pushResult
+        let reason
+        if (limit > 0 && sentToday >= limit) {
+          reason = `已达每日上限 ${limit} 次，仅记录不推送`
+          pushResult = { status: 'skipped', reason }
+        } else {
+          const text = A.renderMessage(firing, attrs, hostName)
+          pushResult = await pushMessage(text, rec)
+          if (pushResult.status === 'sent' || pushResult.status === 'queued') {
+            for (const a of firing) {
+              state.alerts[a.key].last_push = new Date().toISOString()
+            }
+          }
+          reason = pushResult.reason || pushResult.status
+        }
+
+        state.push_log = [...(state.push_log || []), {
+          at: new Date().toISOString(),
+          day: today,
+          status: pushResult.status,
+          alerts: firing.map((a) => a.key),
+          reason,
+        }].slice(-500)
+
+        const lines = [`${new Date().toISOString()}  ALERT  ${reason}`]
+        for (const a of firing) {
+          const at = attrs[a.key]
+          lines.push(`  ${a.level.padEnd(8)} ${a.key.padEnd(28)} value=${a.value} limit=${a.limit}`
+            + ` top=${at.units[0]?.name ?? '-'} share=${at.top_share_pct ?? '-'}%`)
+          if (paths[a.key]) lines.push(`           现场: ${paths[a.key]}`)
+        }
+        await A.appendLog(dataDir, lines.join('\n'))
+      }
+
+      await A.saveState(dataDir, state)
+
+      // 保留策略
+      const storage = live(config, 'storage', {}) || {}
+      await A.purgeMetrics(dataDir, storage.metricsRetentionDays ?? 14)
+      await A.purgeIncidents(dataDir, storage.incidentsRetentionDays ?? 90)
+      await A.rotateLog(dataDir, storage.logMaxBytes ?? 10 * 1024 * 1024, storage.logKeep ?? 5)
+    } catch (e) {
+      lastError = String(e?.message || e)
+      ctx.logger?.warn?.('dsh-server-monitor: 采集失败 %s', lastError)
+    } finally {
+      running = false
+    }
+  }
+
+  // 启动后先跑一次，之后按 interval 循环
+  ctx.effect(() => {
+    const dispose = ctx.timer.interval(() => { tick() }, intervalSec * 1000)
+    setTimeout(() => { tick() }, 1500)
+    return dispose
+  }, 'dsh-server-monitor: collect loop')
+
+  // ------------------------------------------------------------------
+  // API 路由
+  // ------------------------------------------------------------------
+  const routes = [
+    {
+      path: `${ROUTE_PREFIX}/summary`,
+      async handler(req, res) {
+        if (!isLoopback(req)) return json(res, 403, { error: 'loopback-only' })
+        const state = await A.loadState(dataDir)
+        return json(res, 200, {
+          ok: Boolean(lastRecord),
+          record: lastRecord,
+          error: lastError,
+          capabilities: cap,
+          thresholds,
+          host: hostName,
+          interval_seconds: intervalSec,
+          alert: {
+            botId: settings.botId || (live(config, 'alert', {}) || {}).botId || '',
+            targetId: settings.targetId || (live(config, 'alert', {}) || {}).targetId || '',
+            enabled: (live(config, 'alert', {}) || {}).enabled !== false,
+          },
+          push_log: (state.push_log || []).slice(-20),
+        })
+      },
+    },
+    {
+      path: `${ROUTE_PREFIX}/incidents`,
+      async handler(req, res) {
+        if (!isLoopback(req)) return json(res, 403, { error: 'loopback-only' })
+        const items = await listIncidents(dataDir, 30)
+        return json(res, 200, { count: items.length, incidents: items })
+      },
+    },
+    {
+      path: `${ROUTE_PREFIX}/thresholds`,
+      async handler(req, res) {
+        if (!isLoopback(req)) return json(res, 403, { error: 'loopback-only' })
+        if (req.method === 'GET') return json(res, 200, { thresholds })
+        if (req.method !== 'POST') return json(res, 405, { error: 'method-not-allowed' })
+
+        let payload
+        try {
+          const chunks = []
+          for await (const c of req) chunks.push(c)
+          payload = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        } catch {
+          return json(res, 400, { error: 'invalid-json' })
+        }
+        const updates = payload?.thresholds
+        if (!updates || typeof updates !== 'object') {
+          return json(res, 400, { error: 'thresholds is required' })
+        }
+        const next = { ...thresholds }
+        for (const [k, v] of Object.entries(updates)) {
+          if (!(k in A.DEFAULT_THRESHOLDS)) continue
+          const warn = v?.warn === '' || v?.warn === null ? null : Number(v?.warn)
+          const crit = v?.crit === '' || v?.crit === null ? null : Number(v?.crit)
+          if (warn !== null && !Number.isFinite(warn)) continue
+          if (crit !== null && !Number.isFinite(crit)) continue
+          if (warn !== null && crit !== null && warn > crit) {
+            return json(res, 422, { error: `warn 不能大于 crit（${k}）` })
+          }
+          next[k] = { warn, crit }
+        }
+        thresholds = next
+        await writeFile(thresholdsPath, JSON.stringify(thresholds, null, 2), 'utf8')
+        return json(res, 200, { saved: Object.keys(updates), thresholds })
+      },
+    },
+    {
+      path: `${ROUTE_PREFIX}/targets`,
+      async handler(req, res) {
+        if (!isLoopback(req)) return json(res, 403, { error: 'loopback-only' })
+        const dshIm = dshImService()
+        const current = {
+          botId: settings.botId || (live(config, 'alert', {}) || {}).botId || '',
+          targetId: settings.targetId || (live(config, 'alert', {}) || {}).targetId || '',
+        }
+        if (!dshIm) return json(res, 200, { available: false, targets: [], current })
+        try {
+          const bots = await dshIm.listBots()
+          const targets = []
+          for (const b of bots) {
+            let listed
+            try {
+              listed = await dshIm.listTargets(b.botId)
+            } catch (e) {
+              return json(res, 200, {
+                available: true, targets: [], current,
+                error: `listTargets(${b.botId}) 失败: ${String(e?.message || e)}`,
+              })
+            }
+            // ctx.provide 暴露的 listTargets 已经解包成数组；
+            // 直接调 deliveryService 时才是 { botId, channel, targets }。两种都兼容。
+            const arr = Array.isArray(listed) ? listed : (listed?.targets || [])
+            for (const t of arr) {
+              targets.push({
+                botId: b.botId,
+                channel: b.channel,
+                targetId: t.targetId,
+                name: t.name ?? null,
+                kind: t.kind ?? null,
+              })
+            }
+          }
+          return json(res, 200, {
+            available: true,
+            targets,
+            current,
+            // 便于诊断：把机器人列表也返回，看是 listBots 空还是 listTargets 空
+            bots: (bots || []).map((b) => ({ botId: b.botId, channel: b.channel })),
+          })
+        } catch (e) {
+          return json(res, 200, { available: false, targets: [], current, error: String(e?.message || e) })
+        }
+      },
+    },
+    {
+      path: `${ROUTE_PREFIX}/config`,
+      async handler(req, res) {
+        if (!isLoopback(req)) return json(res, 403, { error: 'loopback-only' })
+        if (req.method !== 'POST') return json(res, 405, { error: 'method-not-allowed' })
+        let payload
+        try {
+          const chunks = []
+          for await (const c of req) chunks.push(c)
+          payload = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        } catch {
+          return json(res, 400, { error: 'invalid-json' })
+        }
+        const botId = typeof payload?.botId === 'string' ? payload.botId.trim() : ''
+        const targetId = typeof payload?.targetId === 'string' ? payload.targetId.trim() : ''
+        if (!botId || !targetId) {
+          return json(res, 400, { error: 'botId 和 targetId 都必须填写' })
+        }
+        await saveSettings({ botId, targetId })
+        return json(res, 200, { saved: { botId, targetId } })
+      },
+    },
+  ]
+
+  for (const r of routes) {
+    ctx.effect(
+      () => ctx.webServer.register({ kind: 'exact', path: r.path, auth: 'anonymous', handler: r.handler }),
+      `dsh-server-monitor: ${r.path}`,
+    )
+  }
+
+  // ------------------------------------------------------------------
+  // Agent 工具
+  // ------------------------------------------------------------------
+  ctx.tools.register({
+    name: 'server_status',
+    description: 'Read this server\'s current CPU, memory, GPU, disk and network usage, '
+      + 'with the top services or containers behind each resource. '
+      + 'Use when the user asks how the server is doing or why something feels slow.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: {
+      schema: { type: 'object' },
+      render(_args, v) {
+        if (!v?.ok) return [{ type: 'text', text: `No sample yet${v?.error ? `: ${v.error}` : '.'}` }]
+        const r = v.record
+        const lines = [
+          `Host ${r.host}, ${r.ncpu} cores, sampled ${r.ts}`,
+          `CPU ${r.cpu?.util ?? '—'}% (iowait ${r.cpu?.iowait ?? '—'}%, load ${r.load?.load1 ?? '—'})`,
+          `Memory ${r.mem?.used_pct ?? '—'}% (${Math.round((r.mem?.avail || 0) / 2 ** 30)} GiB available)`,
+        ]
+        for (const g of r.gpu || []) {
+          lines.push(`GPU${g.index} util ${g.util_pct ?? '—'}% mem ${g.mem_used_pct ?? '—'}% ${g.temp_c ?? '—'}°C`)
+        }
+        for (const d of (r.disks || []).slice(0, 8)) {
+          lines.push(`Disk ${d.mount} ${d.used_pct ?? '—'}%`)
+        }
+        if (r.net?.tcp?.retrans_pct !== undefined && r.net.tcp.retrans_pct !== null) {
+          lines.push(`TCP retransmission ${r.net.tcp.retrans_pct}%`)
+        }
+        const top = (arr, fn) => (arr || []).slice(0, 4).map(fn).join(', ')
+        if (r.attr?.cpu_units?.length) {
+          lines.push(`Top CPU: ${top(r.attr.cpu_units, (u) => `${u.name} ${u.cpu_cores} cores`)}`)
+        }
+        if (r.attr?.mem_units?.length) {
+          lines.push(`Top memory: ${top(r.attr.mem_units, (u) => `${u.name} ${(u.mem_bytes / 2 ** 30).toFixed(1)} GiB`)}`)
+        }
+        if (r.attr?.gpu_units?.length) {
+          lines.push(`Top GPU: ${top(r.attr.gpu_units, (u) => `${u.name} ${(u.gpu_mem_mb / 1024).toFixed(0)} GiB`)}`)
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    async execute() {
+      return {
+        ok: Boolean(lastRecord),
+        error: lastError,
+        record: lastRecord,
+        capabilities: cap,
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'server_incidents',
+    description: 'List past threshold breaches recorded by the server monitor, newest first, '
+      + 'each with the value that breached and the service or container attributed as the cause. '
+      + 'Use when the user asks what went wrong recently or wants to investigate past spikes.',
+    parameters: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'Maximum incidents to return, 1 through 50. Defaults to 10.' },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object' },
+      render(_args, v) {
+        if (!v?.incidents?.length) return [{ type: 'text', text: 'No incidents recorded.' }]
+        const lines = [`${v.count} incident(s), newest first:`]
+        for (const i of v.incidents) {
+          lines.push(`- ${i.created_at} ${i.level} ${i.key} = ${i.value} (limit ${i.limit})`
+            + (i.top_cause ? `, cause ${i.top_cause}${i.top_share !== null ? ` (${i.top_share}%)` : ''}` : ''))
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    async execute(args) {
+      const limit = Math.min(50, Math.max(1, Number(args?.limit) || 10))
+      const items = await listIncidents(dataDir, limit)
+      return { count: items.length, incidents: items }
+    },
+  })
+}
+
+/** 递归读取事件快照。 */
+async function listIncidents(dataDir, limit) {
+  const root = join(dataDir, 'incidents')
+  const out = []
+  async function walk(dir, depth) {
+    if (depth > 4 || out.length >= limit * 4) return
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const e of entries) {
+      const full = join(dir, e.name)
+      if (e.isDirectory()) {
+        await walk(full, depth + 1)
+      } else if (e.name.endsWith('.json')) {
+        try {
+          const data = JSON.parse(await readFile(full, 'utf8'))
+          const a = data.alert || {}
+          out.push({
+            id: data.incident_id || e.name.replace(/\.json$/, ''),
+            created_at: data.created_at,
+            key: a.key,
+            level: a.level,
+            value: a.value,
+            limit: a.limit,
+            top_cause: data.attribution?.units?.[0]?.name ?? null,
+            top_share: data.attribution?.top_share_pct ?? null,
+            image: data.attribution?.units?.[0]?.image ?? null,
+            path: full,
+          })
+        } catch {
+          continue
+        }
+      }
+    }
+  }
+  await walk(root, 0)
+  out.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+  return out.slice(0, limit)
+}
