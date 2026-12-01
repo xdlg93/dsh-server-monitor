@@ -1,6 +1,6 @@
 {
   "name": "dsh-server-monitor",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "description": "Monitors the Linux server your DSH runs on: CPU, memory, GPU, disk and network, with threshold alerts that name the service or container responsible",
   "type": "module",
   "main": "index.js",
@@ -22,7 +22,11 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "pack:release": "node scripts/pack-release.mjs",
+    "publish:index": "node scripts/publish-market-index.mjs",
+    "verify:index": "node scripts/verify-index-digests.mjs",
+    "check": "node --test test/*.test.js && node scripts/verify-index-digests.mjs"
   },
   "keywords": [
     "dsh",
@@ -54,5 +58,8 @@
     "client": {
       "platform": "web"
     }
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

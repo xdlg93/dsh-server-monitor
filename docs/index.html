@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DSH 服务器监控 · 插件索引</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --fg: #111827;
+    --muted: #6b7280;
+    --bg: #ffffff;
+    --card: #f9fafb;
+    --border: #e5e7eb;
+    --accent: #2563eb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --fg: #e5e7eb;
+      --muted: #9ca3af;
+      --bg: #0f1115;
+      --card: #171a21;
+      --border: #2a2f3a;
+      --accent: #60a5fa;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 48px 20px 80px;
+    background: var(--bg); color: var(--fg);
+    font: 15px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+          "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+  main { max-width: 720px; margin: 0 auto; }
+  header { display: flex; gap: 16px; align-items: center; margin-bottom: 8px; }
+  header img { width: 64px; height: 64px; border-radius: 14px; }
+  h1 { font-size: 24px; margin: 0; letter-spacing: -.01em; }
+  .sub { color: var(--muted); font-size: 14px; margin: 0; }
+  p { color: var(--fg); }
+  h2 { font-size: 15px; margin: 36px 0 10px; letter-spacing: -.01em; }
+  pre {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 14px 16px; overflow-x: auto;
+    font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  code { font: inherit; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; margin-top: 8px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; font-size: 13px; }
+  a { color: var(--accent); }
+  .note { color: var(--muted); font-size: 13px; }
+  ul { padding-left: 20px; }
+  li { margin: 4px 0; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <img src="icons/dsh-server-monitor.png" alt="">
+    <div>
+      <h1>服务器监控</h1>
+      <p class="sub">DSH 插件索引 · dsh-server-monitor</p>
+    </div>
+  </header>
+
+  <p>监控 DSH 所在服务器的 CPU、内存、GPU、磁盘与网络。超阈值时自动定位到具体的容器、
+  systemd 服务或进程，并通过 DSH-IM 推送告警。装好即用。</p>
+
+  <h2>索引地址</h2>
+  <pre><code>https://xdlg93.github.io/dsh-server-monitor/index.json</code></pre>
+  <p class="note">在 DSH 的「设置 → 插件 → 发现 → 添加索引源」里粘贴上面的地址。</p>
+
+  <h2>安装</h2>
+  <pre><code>dsh plugin --profile web install dsh-server-monitor</code></pre>
+  <p>或固定版本：</p>
+  <pre><code>dsh plugin --profile web install git+https://github.com/xdlg93/dsh-server-monitor.git#v0.0.1</code></pre>
+  <p>访问不了 github.com 时，用 tarball 直链：</p>
+  <pre><code>dsh plugin --profile web add https://xdlg93.github.io/dsh-server-monitor/pkg/dsh-server-monitor-0.0.1.tgz</code></pre>
+
+  <h2>能力</h2>
+  <table>
+    <tr><th>维度</th><th>内容</th></tr>
+    <tr><td>CPU</td><td>util / user / system / iowait / steal，负载，PSI 压力</td></tr>
+    <tr><td>内存</td><td>使用率、可用量、Swap、cache</td></tr>
+    <tr><td>GPU</td><td>逐卡利用率、显存、温度、功耗（NVIDIA）</td></tr>
+    <tr><td>磁盘</td><td>逐挂载点容量与 inode，逐设备 IOPS / 吞吐 / await / util</td></tr>
+    <tr><td>网络</td><td>逐网卡收发与错误丢包，TCP 重传率</td></tr>
+    <tr><td>归因</td><td>container: / service: / proc: 三类 unit，走 cgroup v2</td></tr>
+  </table>
+
+  <h2>已知限制</h2>
+  <ul>
+    <li>采集只在 DSH Host 运行时进行，Host 停止则监控停止。</li>
+    <li>进程级内存精确归因需要 root；容器走 cgroup，不受影响。</li>
+    <li>仅支持 Linux。</li>
+  </ul>
+
+  <h2>链接</h2>
+  <ul>
+    <li><a href="https://github.com/xdlg93/dsh-server-monitor">GitHub 仓库</a></li>
+    <li><a href="https://github.com/xdlg93/dsh-server-monitor/releases">版本发布</a></li>
+    <li><a href="index.json">index.json</a></li>
+  </ul>
+</main>
+</body>
+</html>
