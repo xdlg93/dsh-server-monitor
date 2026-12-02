@@ -20,6 +20,7 @@ import { probeCapabilities } from './src/collector.js'
 import { buildTrend } from './src/trend.js'
 import { computeBaseline, RULES as BASELINE_RULES } from './src/baseline.js'
 import * as A from './src/alert.js'
+import { adaptiveThresholds, describeAdaptive } from './src/adaptive.js'
 
 export const name = 'dsh-server-monitor'
 
@@ -55,6 +56,27 @@ export const Config = z.object({
 })
 
 const ROUTE_PREFIX = '/api/dsh-server-monitor'
+
+/** readJson 的失败哨兵：用 Symbol 区分「解析失败」与「合法但为空的对象」。 */
+const INVALID = Symbol('invalid-json')
+
+/** 读请求体 JSON；空体返回 {}，解析失败返回 INVALID。 */
+async function readJson(req, limit = 64 * 1024) {
+  const chunks = []
+  let size = 0
+  for await (const c of req) {
+    size += c.length
+    if (size > limit) return INVALID
+    chunks.push(c)
+  }
+  const text = Buffer.concat(chunks).toString('utf8').trim()
+  if (!text) return {}
+  try {
+    return JSON.parse(text)
+  } catch {
+    return INVALID
+  }
+}
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 
 function json(res, status, value) {
@@ -94,14 +116,35 @@ export async function apply(ctx, config) {
   await mkdir(join(dataDir, 'metrics'), { recursive: true })
   await mkdir(join(dataDir, 'incidents'), { recursive: true })
 
-  // 阈值文件：用户可以在看板里改，也可以直接编辑
+  // ------------------------------------------------------------------
+  // 能力探测（阈值初始化需要核数与内存总量）
+  // ------------------------------------------------------------------
+  const cap = await probeCapabilities()
+  if (!live(config, 'enableGpu', true)) cap.nvidia = false
+  if (!live(config, 'enableDocker', true)) cap.docker = false
+
+  // 阈值文件：用户可以在看板里改，也可以直接编辑。
+  // 首次安装时按机器规格生成初始值，而不是用一套硬编码的通用值——
+  // 384 核机器和 4 核 VPS 用同一个 CPU 阈值必然有一边不准。
   const thresholdsPath = join(dataDir, 'thresholds.json')
-  let thresholds = A.DEFAULT_THRESHOLDS
+  const adaptive = adaptiveThresholds({
+    ncpu: cap.ncpu,
+    memTotalBytes: cap.mem_total_bytes,
+    hasGpu: cap.nvidia,
+  })
+  let thresholds = adaptive
+  let thresholdsInitialized = false
   try {
-    thresholds = { ...A.DEFAULT_THRESHOLDS, ...JSON.parse(await readFile(thresholdsPath, 'utf8')) }
+    thresholds = { ...adaptive, ...JSON.parse(await readFile(thresholdsPath, 'utf8')) }
   } catch {
-    await writeFile(thresholdsPath, JSON.stringify(A.DEFAULT_THRESHOLDS, null, 2), 'utf8').catch(() => {})
+    thresholdsInitialized = true
+    await writeFile(thresholdsPath, JSON.stringify(adaptive, null, 2), 'utf8').catch(() => {})
   }
+  const adaptiveNote = describeAdaptive({
+    ncpu: cap.ncpu,
+    memTotalBytes: cap.mem_total_bytes,
+    hasGpu: cap.nvidia,
+  })
 
   // 推送目标：看板里选好后写这里，优先于 cordis.patch.yml 的 config
   const settingsPath = join(dataDir, 'settings.json')
@@ -114,6 +157,136 @@ export async function apply(ctx, config) {
   async function saveSettings(next) {
     settings = { ...settings, ...next }
     await writeFile(settingsPath, JSON.stringify(settings, null, 2), 'utf8')
+  }
+
+  // ------------------------------------------------------------------
+  // 基线状态机
+  //
+  // 窗口是「固定」的：从 startAt 起算满 baselineMinHours 小时，不随时间滚动。
+  // 为什么不用滑动窗口：推荐值应该稳定，用户应用之后就不该莫名变掉；
+  // 机器负载模式变了，由用户主动点「重新采集」来更新。
+  // ------------------------------------------------------------------
+
+  // 算法版本：改动推荐逻辑时递增，旧缓存自动失效
+  const BASELINE_ALGO_VERSION = 2
+
+  const BASELINE_DEFAULT = {
+    startAt: null,        // 固定窗口起点（毫秒）
+    status: 'collecting', // collecting | ready | applied | dismissed
+    result: null,         // 缓存的推荐结果
+    appliedAt: null,
+    appliedKeys: null,
+    lastComputedAt: null,
+  }
+
+  /** 读基线状态；没有就按「首次采集时间」初始化。 */
+  async function loadBaseline() {
+    const st = await A.loadState(dataDir)
+    if (st.baseline && typeof st.baseline === 'object') {
+      return { ...BASELINE_DEFAULT, ...st.baseline }
+    }
+    // 首次运行：起点取最早一条采集记录，没有就用现在
+    let startAt = Date.now()
+    try {
+      const dir = join(dataDir, 'metrics')
+      const files = (await readdir(dir)).filter((f) => f.startsWith('metrics-') && f.endsWith('.jsonl')).sort()
+      if (files.length > 0) {
+        const raw = await readFile(join(dir, files[0]), 'utf8')
+        const firstLine = raw.split('\n').find((l) => l.trim())
+        if (firstLine) {
+          const t = JSON.parse(firstLine).ts_ms
+          if (Number.isFinite(t)) startAt = t
+        }
+      }
+    } catch {
+      // 读不到就用现在
+    }
+    return { ...BASELINE_DEFAULT, startAt }
+  }
+
+  /** 修改并持久化基线状态。 */
+  async function updateBaseline(mutate) {
+    const st = await A.loadState(dataDir)
+    const bs = { ...BASELINE_DEFAULT, ...(st.baseline || {}) }
+    if (!bs.startAt) {
+      bs.startAt = (await loadBaseline()).startAt
+    }
+    mutate(bs)
+    st.baseline = bs
+    await A.saveState(dataDir, st)
+    return bs
+  }
+
+  /**
+   * 看板读的基线视图：状态 + 缓存结果。
+   * 已忽略时不再计算，省掉一次文件扫描。
+   */
+  async function baselineView() {
+    const bs = await loadBaseline()
+    if (bs.status === 'dismissed') {
+      return { ...bs, result: null }
+    }
+    // 有缓存且算法版本一致才用缓存。
+    // 加版本号是因为：改了计算逻辑后，旧缓存会让新逻辑看起来「没生效」。
+    const cacheFresh = bs.result
+      && bs.result.algo_version === BASELINE_ALGO_VERSION
+      // 缓存里没 ready，但按时间早该 ready 了 → 视为过期，立即重算
+      && (bs.result.ready || !bs.startAt || Date.now() < bs.startAt + baselineMinHours * 3600000)
+    if (cacheFresh) {
+      return { ...bs, result: bs.result }
+    }
+    if (bs.result && bs.result.algo_version === BASELINE_ALGO_VERSION) {
+      // 过期缓存：重算一次再返回
+      await refreshBaselineCache({ force: true })
+      const fresh = await loadBaseline()
+      return { ...fresh, result: fresh.result }
+    }
+    const result = await computeBaseline({
+      dataDir,
+      startAt: bs.startAt,
+      currentThresholds: thresholds,
+      minHours: baselineMinHours,
+      intervalSeconds: intervalSec,
+    })
+    return { ...bs, result }
+  }
+
+  /** 每小时在采集循环里跑一次，把结果缓存下来，避免每次打开看板都重算。 */
+  async function refreshBaselineCache(opts = {}) {
+    const bs = await loadBaseline()
+    if (bs.status === 'dismissed' || bs.status === 'applied') return
+    const now = Date.now()
+
+    // 距基线期结束还有多久
+    const endAt = bs.startAt ? bs.startAt + baselineMinHours * 3600000 : now
+    const untilEnd = endAt - now
+
+    // 节流窗口：
+    //   - 平时每小时算一次（省资源）
+    //   - 临近结束（最后 10 分钟）每 30 秒算一次
+    //   - 已过期还没 ready 时每 30 秒算一次
+    // 早期版本一律 1 小时节流，导致 19:49 算出 23.92 小时后要等到 20:49 才重算，
+    // 用户会卡在「还需 0.1 小时」很久。
+    let throttleMs = 3600000
+    if (untilEnd <= 10 * 60000) throttleMs = 30000
+    if (opts.force) throttleMs = 0
+
+    if (!opts.force && bs.lastComputedAt && now - bs.lastComputedAt < throttleMs && bs.result) return
+
+    const result = await computeBaseline({
+      dataDir,
+      startAt: bs.startAt,
+      currentThresholds: thresholds,
+      minHours: baselineMinHours,
+      intervalSeconds: intervalSec,
+    })
+    result.algo_version = BASELINE_ALGO_VERSION
+    await updateBaseline((s) => {
+      s.result = result
+      s.lastComputedAt = now
+      // 就绪后固定为 ready，不因为后续数据变化而退回 collecting
+      if (result.ready && s.status === 'collecting') s.status = 'ready'
+    })
   }
 
   /** 当前生效的告警策略：settings.json 优先，其次 cordis.patch.yml，最后默认值。 */
@@ -130,13 +303,6 @@ export async function apply(ctx, config) {
       notifyRecovery: pick('notifyRecovery', false),
     }
   }
-
-  // ------------------------------------------------------------------
-  // 能力探测
-  // ------------------------------------------------------------------
-  const cap = await probeCapabilities()
-  if (!live(config, 'enableGpu', true)) cap.nvidia = false
-  if (!live(config, 'enableDocker', true)) cap.docker = false
 
   ctx.logger?.info?.(
     'dsh-server-monitor: %d 核, GPU=%s, Docker=%s, 数据目录 %s',
@@ -305,6 +471,13 @@ export async function apply(ctx, config) {
 
       await A.saveState(dataDir, state)
 
+      // 基线缓存：每小时算一次，避免每次打开看板都重扫文件
+      try {
+        await refreshBaselineCache()
+      } catch (e) {
+        ctx.logger?.warn?.('dsh-server-monitor: 基线计算失败 %s', String(e?.message || e))
+      }
+
       // 保留策略
       const storage = live(config, 'storage', {}) || {}
       await A.purgeMetrics(dataDir, storage.metricsRetentionDays ?? 14)
@@ -340,6 +513,8 @@ export async function apply(ctx, config) {
           error: lastError,
           capabilities: cap,
           thresholds,
+          thresholds_initialized: thresholdsInitialized,
+          adaptive_note: adaptiveNote,
           host: hostName,
           interval_seconds: intervalSec,
           alert: {
@@ -351,6 +526,29 @@ export async function apply(ctx, config) {
           },
           push_log: (state.push_log || []).slice(-20),
         })
+      },
+    },
+    {
+      path: `${ROUTE_PREFIX}/refresh`,
+      async handler(req, res) {
+        if (!isLoopback(req)) return json(res, 403, { error: 'loopback-only' })
+        if (req.method !== 'POST') return json(res, 405, { error: 'method-not-allowed' })
+        try {
+          // 立即跑一次完整采集（快照 + 1 秒窗口 + 差分 + 告警判定），
+          // 而不是只把内存里的 lastRecord 再返回一遍。
+          const before = lastRecord?.ts_ms ?? 0
+          await tick()
+          // 手动刷新时不受节流限制，立即重算基线
+          await refreshBaselineCache({ force: true }).catch(() => {})
+          return json(res, 200, {
+            ok: Boolean(lastRecord),
+            refreshed: (lastRecord?.ts_ms ?? 0) > before,
+            record: lastRecord,
+            error: lastError,
+          })
+        } catch (e) {
+          return json(res, 500, { error: String(e?.message || e) })
+        }
       },
     },
     {
@@ -418,12 +616,7 @@ export async function apply(ctx, config) {
       async handler(req, res) {
         if (!isLoopback(req)) return json(res, 403, { error: 'loopback-only' })
         try {
-          const b = await computeBaseline({
-            dataDir,
-            currentThresholds: thresholds,
-            minHours: baselineMinHours,
-          })
-          return json(res, 200, b)
+          return json(res, 200, await baselineView())
         } catch (e) {
           return json(res, 500, { error: String(e?.message || e) })
         }
@@ -434,31 +627,19 @@ export async function apply(ctx, config) {
       async handler(req, res) {
         if (!isLoopback(req)) return json(res, 403, { error: 'loopback-only' })
         if (req.method !== 'POST') return json(res, 405, { error: 'method-not-allowed' })
-        let payload = {}
+        const payload = await readJson(req)
+        if (payload === INVALID) return json(res, 400, { error: 'invalid-json' })
         try {
-          const chunks = []
-          for await (const c of req) chunks.push(c)
-          const text = Buffer.concat(chunks).toString('utf8')
-          if (text.trim()) payload = JSON.parse(text)
-        } catch {
-          return json(res, 400, { error: 'invalid-json' })
-        }
-        try {
-          const b = await computeBaseline({
-            dataDir,
-            currentThresholds: thresholds,
-            minHours: baselineMinHours,
-          })
-          if (!b.ready) {
-            return json(res, 409, { error: b.reason, ready: false })
+          const b = await baselineView()
+          if (!b.result || !b.result.ready) {
+            return json(res, 409, { error: b.result?.reason || '基线尚未就绪', ready: false })
           }
-          // 允许只应用用户勾选的部分
           const only = Array.isArray(payload?.keys) && payload.keys.length
             ? new Set(payload.keys)
             : null
           const next = { ...thresholds }
           const applied = []
-          for (const [key, rec] of Object.entries(b.recommendations)) {
+          for (const [key, rec] of Object.entries(b.result.recommendations)) {
             if (only && !only.has(key)) continue
             next[key] = { warn: rec.warn, crit: rec.crit }
             applied.push(key)
@@ -468,8 +649,49 @@ export async function apply(ctx, config) {
           }
           thresholds = next
           await writeFile(thresholdsPath, JSON.stringify(thresholds, null, 2), 'utf8')
+          await updateBaseline((bs) => {
+            bs.status = 'applied'
+            bs.appliedAt = Date.now()
+            bs.appliedKeys = applied
+          })
           await A.appendLog(dataDir, `${new Date().toISOString()}  BASELINE-APPLY  ${applied.length} 项`)
-          return json(res, 200, { applied, thresholds })
+          return json(res, 200, { applied, thresholds, baseline: await baselineView() })
+        } catch (e) {
+          return json(res, 500, { error: String(e?.message || e) })
+        }
+      },
+    },
+    {
+      path: `${ROUTE_PREFIX}/baseline/restart`,
+      async handler(req, res) {
+        if (!isLoopback(req)) return json(res, 403, { error: 'loopback-only' })
+        if (req.method !== 'POST') return json(res, 405, { error: 'method-not-allowed' })
+        try {
+          // 以「现在」为新起点重新采 24 小时；旧结果作废
+          await updateBaseline((bs) => {
+            bs.startAt = Date.now()
+            bs.status = 'collecting'
+            bs.result = null
+            bs.appliedAt = null
+            bs.appliedKeys = null
+            bs.lastComputedAt = null
+          })
+          await A.appendLog(dataDir, `${new Date().toISOString()}  BASELINE-RESTART`)
+          return json(res, 200, { baseline: await baselineView() })
+        } catch (e) {
+          return json(res, 500, { error: String(e?.message || e) })
+        }
+      },
+    },
+    {
+      path: `${ROUTE_PREFIX}/baseline/dismiss`,
+      async handler(req, res) {
+        if (!isLoopback(req)) return json(res, 403, { error: 'loopback-only' })
+        if (req.method !== 'POST') return json(res, 405, { error: 'method-not-allowed' })
+        try {
+          await updateBaseline((bs) => { bs.status = 'dismissed' })
+          await A.appendLog(dataDir, `${new Date().toISOString()}  BASELINE-DISMISS`)
+          return json(res, 200, { baseline: await baselineView() })
         } catch (e) {
           return json(res, 500, { error: String(e?.message || e) })
         }

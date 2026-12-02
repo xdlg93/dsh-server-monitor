@@ -169,29 +169,34 @@ function rec(tsMs, cpuUtil, memUsed) {
   }
 }
 
-test('基线期未满时 ready=false 并给出还需多久', async () => {
+test('基线期未满时 ready=false 并给出进度', async () => {
   const now = Date.UTC(2026, 11, 2, 12, 0, 0)
-  const records = Array.from({ length: 100 }, (_, i) => rec(now - (100 - i) * 60000, 10, 20))
+  const startAt = now - 100 * 60000
+  const records = Array.from({ length: 100 }, (_, i) => rec(startAt + i * 60000, 10, 20))
   const dir = await makeDir(records)
   try {
-    const b = await computeBaseline({ dataDir: dir, now })
+    const b = await computeBaseline({ dataDir: dir, now, startAt })
     assert.equal(b.ready, false)
-    assert.ok(b.reason.includes('还需积累'), b.reason)
+    assert.ok(b.reason.includes('还需采集'), b.reason)
     assert.ok(b.span_hours < BASELINE_MIN_HOURS)
+    assert.ok(b.progress_pct > 0 && b.progress_pct < 100, `进度应在 0-100，得到 ${b.progress_pct}`)
+    assert.ok(b.end_at, '应给出预计完成时间')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
 })
 
-test('基线期满 24 小时且样本足够时 ready=true', async () => {
+test('基线期满 24 小时且覆盖率足够时 ready=true', async () => {
   const now = Date.UTC(2026, 11, 2, 12, 0, 0)
-  // 25 小时，每 2 分钟一条 = 750 条
-  const records = Array.from({ length: 750 }, (_, i) => rec(now - (750 - i) * 120000, 10, 20))
+  const startAt = now - 25 * 3600000
+  // 25 小时，每 60 秒一条 = 1500 条
+  const records = Array.from({ length: 1500 }, (_, i) => rec(startAt + i * 60000, 10, 20))
   const dir = await makeDir(records)
   try {
-    const b = await computeBaseline({ dataDir: dir, now })
+    const b = await computeBaseline({ dataDir: dir, now, startAt, intervalSeconds: 60 })
     assert.equal(b.ready, true, b.reason)
     assert.ok(b.samples >= BASELINE_MIN_SAMPLES)
+    assert.ok(b.coverage_pct >= 80, `覆盖率应达标，得到 ${b.coverage_pct}`)
     assert.ok(Object.keys(b.recommendations).length > 0)
   } finally {
     await rm(dir, { recursive: true, force: true })
@@ -237,6 +242,90 @@ test('坏行被跳过', async () => {
   try {
     const b = await computeBaseline({ dataDir: dir, now })
     assert.equal(b.samples, 1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+
+// ---------------- 固定窗口语义 ----------------
+
+test('固定窗口：只统计 [startAt, startAt+24h]，不随 now 滚动', async () => {
+  const startAt = Date.UTC(2026, 11, 1, 0, 0, 0)
+  const records = []
+  // 从 startAt 起连续 48 小时，每 2 分钟一条
+  for (let i = 0; i < 1440; i += 1) records.push(rec(startAt + i * 120000, 10, 20))
+  const dir = await makeDir(records)
+  try {
+    // 在 48 小时后计算，窗口仍应只覆盖前 24 小时
+    const now = startAt + 48 * 3600000
+    const b = await computeBaseline({ dataDir: dir, now, startAt, intervalSeconds: 120 })
+    assert.equal(b.start_at, new Date(startAt).toISOString())
+    assert.equal(b.end_at, new Date(startAt + 24 * 3600000).toISOString())
+    // 24 小时 / 2 分钟 = 720 条
+    assert.equal(b.samples, 720, `应只统计窗口内 720 条，得到 ${b.samples}`)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('起点之前的记录不计入', async () => {
+  const startAt = Date.UTC(2026, 11, 2, 0, 0, 0)
+  const records = []
+  // 起点前 12 小时 + 起点后 12 小时
+  for (let i = 0; i < 360; i += 1) records.push(rec(startAt - 12 * 3600000 + i * 120000, 99, 99))
+  for (let i = 0; i < 360; i += 1) records.push(rec(startAt + i * 120000, 10, 20))
+  const dir = await makeDir(records)
+  try {
+    const b = await computeBaseline({ dataDir: dir, now: startAt + 12 * 3600000, startAt })
+    // 起点前那批 CPU=99，若被计入，max 会是 99
+    assert.equal(b.stats['cpu.util'].max, 10, '起点前的高值不应出现在统计里')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('覆盖率不足时不 ready，并说明原因', async () => {
+  const now = Date.UTC(2026, 11, 2, 12, 0, 0)
+  const startAt = now - 25 * 3600000
+  // 窗口 24 小时应有 1440 条，这里只放 300 条（每 288 秒一条）→ 覆盖率约 21%
+  const records = Array.from({ length: 300 }, (_, i) => rec(startAt + i * 288000, 10, 20))
+  const dir = await makeDir(records)
+  try {
+    const b = await computeBaseline({ dataDir: dir, now, startAt, intervalSeconds: 60 })
+    assert.equal(b.ready, false)
+    assert.ok(b.coverage_pct < 80, `覆盖率应不足，得到 ${b.coverage_pct}`)
+    assert.ok(b.reason.includes('覆盖率') || b.reason.includes('样本'), b.reason)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('不传 startAt 时用最早一条记录作为起点', async () => {
+  const now = Date.UTC(2026, 11, 2, 12, 0, 0)
+  const firstTs = now - 10 * 3600000
+  const records = Array.from({ length: 100 }, (_, i) => rec(firstTs + i * 60000, 10, 20))
+  const dir = await makeDir(records)
+  try {
+    const b = await computeBaseline({ dataDir: dir, now })
+    assert.equal(b.start_at, new Date(firstTs).toISOString(), '应取最早一条记录')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('窗口未走完时覆盖率按已过时长算，不应虚低', async () => {
+  const now = Date.UTC(2026, 11, 2, 12, 0, 0)
+  const startAt = now - 18 * 3600000
+  // 18 小时完整采集：18 * 60 = 1080 条
+  const records = Array.from({ length: 1080 }, (_, i) => rec(startAt + i * 60000, 10, 20))
+  const dir = await makeDir(records)
+  try {
+    const b = await computeBaseline({ dataDir: dir, now, startAt, intervalSeconds: 60 })
+    // 若拿完整 24h 的 1440 当分母会算出 75%，看起来像采集中断
+    assert.ok(b.coverage_pct >= 99, `18 小时采满应接近 100%，得到 ${b.coverage_pct}%`)
+    assert.equal(b.ready, false, '时间没满仍不 ready')
+    assert.ok(b.reason.includes('还需采集'), b.reason)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

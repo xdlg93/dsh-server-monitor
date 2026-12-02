@@ -18,6 +18,7 @@ window.__ModuleLoader__.load({
       title: '服务器监控',
       subtitle: '每 {sec} 秒采集一次',
       refresh: '刷新',
+      refreshing: '采集中…',
       loading: '读取中…',
       noData: '还没有采集数据，首个采样点会在插件启动后约 2 秒内产生。',
       stale: '数据已 {min} 分钟未更新',
@@ -64,6 +65,7 @@ window.__ModuleLoader__.load({
       updated: '更新于 {time}',
       pushLog: '最近推送',
       noPush: '暂无推送记录',
+      incidentsMore: '仅显示最近 10 条，另有 {n} 条更早记录见 events.log',
       diskNone: '没有可用的挂载点',
       diskDetail: '{n} 块盘 · {used} / {total} · 余 {free} · inode {inode}%',
       diskWorst: '最满 {mount} {pct}%',
@@ -91,6 +93,8 @@ window.__ModuleLoader__.load({
       policyHysteresisHint: '降到 阈值-该值 以下才算恢复',
       policyRecovery: '发送恢复通知',
       trend: '历史趋势',
+      collapse: '收起',
+      expand: '展开',
       trendError: '趋势数据读取失败：{msg}',
       trendMeta: '{n} 个采样点，聚合为 {buckets} 个点（每点 {bucket} 分钟）',
     }
@@ -99,6 +103,7 @@ window.__ModuleLoader__.load({
       title: 'Server monitor',
       subtitle: 'Sampled every {sec} seconds',
       refresh: 'Refresh',
+      refreshing: 'Sampling…',
       loading: 'Loading…',
       noData: 'No sample yet. The first one appears about 2 seconds after the plugin starts.',
       stale: 'Data is {min} minutes old',
@@ -142,6 +147,7 @@ window.__ModuleLoader__.load({
       updated: 'Updated {time}',
       pushLog: 'Recent pushes',
       noPush: 'No pushes yet',
+      incidentsMore: 'Showing the latest 10; {n} earlier records are in events.log',
       diskNone: 'No mounted filesystem',
       diskDetail: '{n} disks · {used} / {total} · {free} free · inode {inode}%',
       diskWorst: 'fullest {mount} {pct}%',
@@ -169,6 +175,8 @@ window.__ModuleLoader__.load({
       policyHysteresisHint: 'Recovery needs to drop below threshold minus this',
       policyRecovery: 'Send recovery notices',
       trend: 'History',
+      collapse: 'Collapse',
+      expand: 'Expand',
       trendError: 'Could not load history: {msg}',
       trendMeta: '{n} samples aggregated into {buckets} points ({bucket} min each)',
     }
@@ -208,6 +216,18 @@ window.__ModuleLoader__.load({
         border: '1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.25))',
         borderRadius: '10px', padding: '14px 16px',
         background: 'var(--dsw-alias-bg-elevated, transparent)',
+        // 窄屏（手机浏览器）下，表格里的固定宽度列会把卡片撑破：
+        // flex 子项默认 min-width:auto，必须显式归零才能让内部的滚动容器生效。
+        minWidth: 0,
+        boxSizing: 'border-box',
+        maxWidth: '100%',
+      },
+      // 表格横向滚动容器：列多时自己滚，不撑破卡片
+      tableWrap: {
+        width: '100%',
+        minWidth: 0,
+        overflowX: 'auto',
+        WebkitOverflowScrolling: 'touch',
       },
       panelHeader: {
         display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap',
@@ -218,7 +238,8 @@ window.__ModuleLoader__.load({
         height: '1px', margin: '6px 0',
         background: 'var(--dsw-alias-border-subtle, rgba(128,128,128,.25))',
       },
-      table: { width: '100%', borderCollapse: 'collapse', fontSize: '12px' },
+      // 表格给一个最小宽度，窄屏时由外层 tableWrap 横向滚动，而不是压缩列
+      table: { width: '100%', minWidth: '420px', borderCollapse: 'collapse', fontSize: '12px' },
       th: {
         textAlign: 'left', padding: '6px 8px', opacity: 0.6, fontWeight: 500,
         borderBottom: '1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.25))',
@@ -345,6 +366,49 @@ window.__ModuleLoader__.load({
      * 占比 = 该项数值 / 本表所有项数值之和，用进度条 + 百分比显示，
      * 一眼能看出「是不是这一项独大」。PID 只列前几个，多进程服务显示 +N。
      */
+    /**
+     * 可折叠的卡片外壳。
+     *
+     * 资源占用 TOP / 告警事件 / 阈值设置 / 基线采集都用它，
+     * 保证四个卡片的收起展开按钮位置、样式、持久化行为一致。
+     *
+     * 标题行只有「标题 + 按钮」；副信息（如「已采集 24.0 小时」）单独一行，
+     * 否则窄屏上会和标题挤在一起把按钮顶出去。
+     */
+    function CollapsiblePanel({ id, title, t, children, extra, defaultOpen = true }) {
+      const storageKey = 'dsh-server-monitor.panel.' + id
+      const [open, setOpen] = React.useState(() => {
+        try {
+          const saved = localStorage.getItem(storageKey)
+          return saved === null ? defaultOpen : saved === '1'
+        } catch {
+          return defaultOpen
+        }
+      })
+      const toggle = () => {
+        setOpen((v) => {
+          const next = !v
+          try { localStorage.setItem(storageKey, next ? '1' : '0') } catch { /* 隐私模式下忽略 */ }
+          return next
+        })
+      }
+      return h('div', { style: S.panel },
+        h('div', { style: { ...S.panelHeader, cursor: 'pointer', flexWrap: 'nowrap' }, onClick: toggle },
+          h('div', { style: S.sectionTitle }, title),
+          h('button', {
+            style: {
+              ...S.btn, marginLeft: 'auto', padding: '2px 10px',
+              fontSize: '11px', flexShrink: 0,
+            },
+            onClick: (e) => { e.stopPropagation(); toggle() },
+            title: open ? t('collapse') : t('expand'),
+          }, open ? '▾ ' + t('collapse') : '▸ ' + t('expand')),
+        ),
+        extra ? h('div', { style: { ...S.small, marginTop: '-6px' } }, extra) : null,
+        open ? children : null,
+      )
+    }
+
     function UnitTable({ rows, valueFn, valueOf, total, t }) {
       if (!rows || rows.length === 0) return null
 
@@ -405,17 +469,18 @@ window.__ModuleLoader__.load({
         ['topGpu', gpuRows, (u) => `${fmt((u.gpu_mem_mb || 0) / 1024, 1)} GiB`, (u) => u.gpu_mem_mb, gpuTotal],
       ].filter(([, rows]) => rows.length > 0)
 
-      const children = [h('div', { style: S.panelHeader }, h('div', { style: S.sectionTitle }, t('topTitle')))]
+      const children = []
       groups.forEach(([label, rows, valueFn, valueOf, total], i) => {
         // 第一组之前不加线，之后每组前加一条
         if (i > 0) children.push(h('div', { key: `hr-${label}`, style: S.divider }))
         children.push(h('div', { key: label, style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
           h('div', { style: S.subTitle }, t(label)),
-          h(UnitTable, { rows, valueFn, valueOf, total, t }),
+          // 表格包滚动容器：窄屏时横向滚动，不撑破卡片
+          h('div', { style: S.tableWrap }, h(UnitTable, { rows, valueFn, valueOf, total, t })),
         ))
       })
 
-      return h('div', { style: S.panel }, children)
+      return h(CollapsiblePanel, { id: 'top', title: t('topTitle'), t }, children)
     }
 
     function TargetPicker({ targets, available, current, onSave, t }) {
@@ -658,7 +723,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function ThresholdEditor({ thresholds, onSave, t, intervalSec }) {
+    function ThresholdEditor({ thresholds, onSave, t, intervalSec, note }) {
       const [draft, setDraft] = React.useState({})
       const [status, setStatus] = React.useState('')
       React.useEffect(() => { setDraft(thresholds || {}) }, [thresholds])
@@ -668,10 +733,17 @@ window.__ModuleLoader__.load({
         setStatus('')
       }
 
-      return h('div', { style: S.panel },
-        h('div', { style: S.panelHeader }, h('div', { style: S.sectionTitle }, t('thresholds'))),
+      return h(CollapsiblePanel, {
+        id: 'thresholds',
+        title: t('thresholds'),
+        t,
+        // 默认收起：17 行阈值表很长
+        defaultOpen: false,
+      },
         h('div', { style: S.small }, t('thresholdsHint', { sec: intervalSec })),
-        h('table', { style: S.table },
+        // 首次安装时阈值是按机器规格估算的，不是实测值
+        note ? h('div', { style: { ...S.small, color: '#c07f18' } }, t('thresholdsAdaptive', { note })) : null,
+        h('div', { style: S.tableWrap }, h('table', { style: S.table },
           h('thead', null, h('tr', null,
             h('th', { style: S.th }, '指标'),
             h('th', { style: S.th }, t('warn')),
@@ -690,7 +762,7 @@ window.__ModuleLoader__.load({
               onChange: (e) => set(k, 'crit', e.target.value),
             })),
           ))),
-        ),
+        )),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
           h('button', {
             style: S.btn,
@@ -714,6 +786,7 @@ window.__ModuleLoader__.load({
       const [targets, setTargets] = React.useState({ available: false, targets: [] })
       const [tick, setTick] = React.useState(0)
       const [loadError, setLoadError] = React.useState('')
+      const [refreshing, setRefreshing] = React.useState(false)
 
       React.useEffect(() => {
         let alive = true
@@ -806,9 +879,25 @@ window.__ModuleLoader__.load({
           h('div', { style: S.sub }, t('subtitle', { sec: intervalSec })),
           h('div', { style: S.sub }, `${rec.host} · ${rec.ncpu} ${t('cores')}`),
           h('button', {
-            style: { ...S.btn, marginLeft: 'auto' },
-            onClick: () => setTick((x) => x + 1),
-          }, t('refresh')),
+            style: { ...S.btn, marginLeft: 'auto', opacity: refreshing ? 0.6 : 1 },
+            disabled: refreshing,
+            onClick: async () => {
+              // 点刷新要真的重新采一次，而不是把内存里的旧记录再读一遍
+              setRefreshing(true)
+              try {
+                await fetch(API + '/refresh', {
+                  method: 'POST',
+                  credentials: 'same-origin',
+                  headers: { 'content-type': 'application/json' },
+                  body: '{}',
+                })
+              } catch {
+                // 采集失败也继续重读，至少能显示错误
+              }
+              setTick((x) => x + 1)
+              setRefreshing(false)
+            },
+          }, refreshing ? t('refreshing') : t('refresh')),
         ),
         stale ? h('div', { style: S.notice }, t('stale', { min: fmt(ageMin, 0) })) : null,
         data.error ? h('div', { style: S.notice }, t('error', { msg: data.error })) : null,
@@ -851,21 +940,26 @@ window.__ModuleLoader__.load({
 
         h(TopPanel, { rec, t }),
 
-        h('div', { style: S.panel },
-          h('div', { style: S.panelHeader }, h('div', { style: S.sectionTitle }, t('incidents'))),
+        h(CollapsiblePanel, { id: 'incidents', title: t('incidents'), t },
           (data.push_log || []).length === 0
             ? h('div', { style: S.small }, t('noPush'))
-            : h('table', { style: S.table },
-              h('thead', null, h('tr', null,
-                h('th', { style: S.th }, '时间'),
-                h('th', { style: S.th }, '指标'),
-                h('th', { style: S.th }, '结果'),
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+              // 只显示最近 10 条：更早的记录去 events.log 查
+              h('div', { style: S.tableWrap }, h('table', { style: S.table },
+                h('thead', null, h('tr', null,
+                  h('th', { style: S.th }, '时间'),
+                  h('th', { style: S.th }, '指标'),
+                  h('th', { style: S.th }, '结果'),
+                )),
+                h('tbody', null, [...(data.push_log || [])].reverse().slice(0, 10).map((p, i) => h('tr', { key: i },
+                  h('td', { style: S.td }, String(p.at || '').replace('T', ' ').slice(5, 16)),
+                  h('td', { style: S.td }, (p.alerts || []).join(', ')),
+                  h('td', { style: S.td }, p.status + (p.reason ? ` (${p.reason})` : '')),
+                ))),
               )),
-              h('tbody', null, [...(data.push_log || [])].reverse().map((p, i) => h('tr', { key: i },
-                h('td', { style: S.td }, String(p.at || '').replace('T', ' ').slice(5, 16)),
-                h('td', { style: S.td }, (p.alerts || []).join(', ')),
-                h('td', { style: S.td }, p.status + (p.reason ? ` (${p.reason})` : '')),
-              ))),
+              (data.push_log || []).length > 10
+                ? h('div', { style: S.small }, t('incidentsMore', { n: (data.push_log || []).length - 10 }))
+                : null,
             ),
         ),
 
@@ -980,10 +1074,28 @@ window.__ModuleLoader__.load({
     }
 
     function TrendChart({ data, range, selected, hoverIndex, onHover, height }) {
-      const W = 800
       const H = height || 200
       const padL = 44, padR = 12, padT = 10, padB = 22
-      const innerW = W - padL - padR
+
+      // 宽度跟随容器实测值，而不是写死 800。
+      // 写死时容器更宽（如 1200px）会左右各留白，鼠标落在留白区算出的索引全错，
+      // 表现为「悬停点与选中点越靠两边偏移越大」。
+      const wrapRef = React.useRef(null)
+      const [W, setW] = React.useState(800)
+      React.useEffect(() => {
+        const el = wrapRef.current
+        if (!el || typeof ResizeObserver === 'undefined') return undefined
+        const ro = new ResizeObserver((entries) => {
+          const w = entries[0]?.contentRect?.width
+          if (w) setW((prev) => (Math.abs(prev - Math.round(w)) > 1 ? Math.max(320, Math.round(w)) : prev))
+        })
+        ro.observe(el)
+        const first = el.getBoundingClientRect().width
+        if (first) setW(Math.max(320, Math.round(first)))
+        return () => ro.disconnect()
+      }, [])
+
+      const innerW = Math.max(1, W - padL - padR)
       const innerH = H - padT - padB
 
       const hasData = Boolean(data && data.timestamps && data.timestamps.length
@@ -1088,8 +1200,11 @@ window.__ModuleLoader__.load({
         }, '这个时间范围内没有数据'))
       }
 
-      return h('svg', {
+      return h('div', { ref: wrapRef, style: { width: '100%', height: H + 'px' } },
+      h('svg', {
         viewBox: '0 0 ' + W + ' ' + H,
+        // viewBox 宽度已等于容器宽度，缩放比恒为 1，坐标可直接换算
+        preserveAspectRatio: 'none',
         style: { width: '100%', height: H + 'px', display: 'block', overflow: 'visible' },
         onMouseLeave: () => onHover && onHover(null),
         onMouseMove: (e) => {
@@ -1099,7 +1214,8 @@ window.__ModuleLoader__.load({
           const idx = Math.round(((px - padL) / innerW) * (n - 1))
           if (onHover) onHover(Math.max(0, Math.min(n - 1, idx)))
         },
-      }, children)
+      }, children),
+      )
     }
 
     function TrendLegend({ data, selected, hoverIndex, onToggle, metrics }) {

@@ -458,12 +458,22 @@ export async function probeCapabilities() {
   ])
   const hasCgroupV2 = existsSync('/sys/fs/cgroup/cgroup.controllers')
   const hasPsi = existsSync('/proc/pressure/memory')
+  // 内存总量用于生成自适应初始阈值
+  let memTotalBytes = 0
+  try {
+    const mem = await readMemInfo()
+    memTotalBytes = Number(mem?.total) || 0
+  } catch {
+    memTotalBytes = 0
+  }
+
   return {
     nvidia,
     docker: Boolean(dockerBin && dockerBin.trim()),
     cgroup_v2: hasCgroupV2,
     psi: hasPsi,
     ncpu: cpus().length,
+    mem_total_bytes: memTotalBytes,
     platform: process.platform,
   }
 }

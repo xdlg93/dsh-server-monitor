@@ -163,9 +163,12 @@ export async function loadState(dir) {
       alerts: st.alerts || {},
       push_log: st.push_log || [],
       retrans_window: st.retrans_window || [],
+      // 基线状态：collecting | ready | applied | dismissed
+      // startAt 是固定窗口的起点，只有用户点「重新采集」才会变
+      baseline: st.baseline || null,
     }
   } catch {
-    return { version: 1, alerts: {}, push_log: [], retrans_window: [] }
+    return { version: 1, alerts: {}, push_log: [], retrans_window: [], baseline: null }
   }
 }
 

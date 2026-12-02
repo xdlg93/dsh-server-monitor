@@ -26,6 +26,9 @@ export const BASELINE_MIN_HOURS = 24
 /** 至少要有这么多个采样点，否则分位数没有意义。 */
 export const BASELINE_MIN_SAMPLES = 720
 
+/** 覆盖率下限：采集器中途停过就会低于这个值，此时不建议用这批数据。 */
+export const BASELINE_MIN_COVERAGE = 80
+
 /**
  * 指标规则表。
  *
@@ -315,14 +318,26 @@ async function readSlim(path, wantGpu, wantDisks, wantDiskIo) {
 /**
  * 计算基线推荐。
  *
+ * 窗口是「固定」的：从 startAt 起，取满 minHours 小时为止，不会随时间滚动。
+ * 为什么固定：推荐值应该是稳定的，用户应用之后就不该「莫名其妙」变掉。
+ * 机器负载模式变了，由用户主动点「重新采集」来更新。
+ *
  * @param {object} opts
  * @param {string} opts.dataDir 数据目录
+ * @param {number} opts.startAt 基线起点（毫秒）。缺省用最早一条记录的时间
  * @param {object} [opts.currentThresholds] 当前阈值，用于标出「和现在不同」的项
  * @param {number} [opts.now] 当前时间，测试时可注入
  * @param {number} [opts.minHours] 覆盖基线期长度
+ * @param {number} [opts.intervalSeconds] 采集间隔，用于算期望样本数
  */
 export async function computeBaseline(opts) {
-  const { dataDir, currentThresholds = {}, now = Date.now(), minHours = BASELINE_MIN_HOURS } = opts
+  const {
+    dataDir,
+    currentThresholds = {},
+    now = Date.now(),
+    minHours = BASELINE_MIN_HOURS,
+    intervalSeconds = 60,
+  } = opts
 
   const dir = join(dataDir, 'metrics')
   let files = []
@@ -335,23 +350,58 @@ export async function computeBaseline(opts) {
     return emptyResult(minHours, now, '还没有任何采集数据')
   }
 
-  // 只看最近 minHours 天内的文件（基线期通常 1 天，留 2 天余量）
-  const keep = files.slice(-Math.max(2, Math.ceil(minHours / 24) + 1))
-  const all = []
+  // 按时间窗口决定读哪些文件：窗口 [startAt, startAt + minHours]，
+  // 不是「最近 N 个文件」——后者会让「24 小时基线」实际跨 48 小时。
+  const windowEnd = opts.startAt !== undefined && opts.startAt !== null
+    ? opts.startAt + minHours * 3600000
+    : null
+  const fromDay = windowEnd === null
+    ? null
+    : new Date(Math.max(0, opts.startAt) - 86400000).toISOString().slice(0, 10)
+  const toDay = windowEnd === null ? null : new Date(windowEnd).toISOString().slice(0, 10)
+  const keep = files.filter((f) => {
+    if (fromDay === null) return true
+    const m = f.match(/(\d{4}-\d{2}-\d{2})/)
+    if (!m) return false
+    return m[1] >= fromDay && m[1] <= toDay
+  })
+
+  const allRaw = []
   for (const f of keep) {
     const batch = await readSlim(join(dir, f), true, true, true)
-    for (const r of batch) all.push(r)
+    for (const r of batch) allRaw.push(r)
   }
-  if (all.length === 0) {
+  if (allRaw.length === 0) {
     return emptyResult(minHours, now, '采集文件里没有有效记录')
   }
 
-  // 时间跨度直接从已读到的记录里取，不再重复读文件
-  const times = all.map((r) => r.ts_ms).filter((t) => Number.isFinite(t)).sort((a, b) => a - b)
-  const first = times[0] ?? now
-  const last = times[times.length - 1] ?? now
-  const spanHours = (last - first) / 3600000
-  const ready = spanHours >= minHours && all.length >= BASELINE_MIN_SAMPLES
+  // 起点：显式传入优先，否则用最早一条记录
+  const sortedTimes = allRaw.map((r) => r.ts_ms).filter((t) => Number.isFinite(t)).sort((a, b) => a - b)
+  const startAt = (opts.startAt !== undefined && opts.startAt !== null)
+    ? opts.startAt
+    : (sortedTimes[0] ?? now)
+  const endAt = startAt + minHours * 3600000
+
+  // 严格按时间窗口过滤，左闭右开：
+  // [startAt, startAt + 24h)，避免把第 24 小时边界上那条算进「24 小时」里。
+  const all = allRaw.filter((r) => r.ts_ms >= startAt && r.ts_ms < endAt)
+
+  const elapsedHours = Math.max(0, (Math.min(now, endAt) - startAt) / 3600000)
+  // 分母要按「已经过去的时长」算，不是完整的 minHours。
+  // 否则窗口还没走完时覆盖率会虚低（例如走了 18 小时、采了 1080 条，
+  // 拿 1440 当分母会算出 75%，看起来像采集中断）。
+  const fullExpected = Math.round((minHours * 3600) / Math.max(1, intervalSeconds))
+  const elapsedExpected = Math.round((elapsedHours * 3600) / Math.max(1, intervalSeconds))
+  const coverage = elapsedExpected > 0
+    ? Math.round((all.length / elapsedExpected) * 1000) / 10
+    : 0
+  // 就绪 = 时间满了 + 样本数够 + 覆盖率达标（采集器中途停过就重来）
+  const ready = elapsedHours >= minHours
+    && all.length >= BASELINE_MIN_SAMPLES
+    && coverage >= BASELINE_MIN_COVERAGE
+  const spanHours = elapsedHours
+  const first = all.length > 0 ? all[0].ts_ms : startAt
+  const last = all.length > 0 ? all[all.length - 1].ts_ms : startAt
 
   // 逐指标统计
   const series = {}
@@ -387,30 +437,56 @@ export async function computeBaseline(opts) {
 
   return {
     ready,
-    reason: ready
-      ? `已积累 ${spanHours.toFixed(1)} 小时、${all.length} 个采样点`
-      : `还需积累 ${Math.max(0, minHours - spanHours).toFixed(1)} 小时（当前 ${spanHours.toFixed(1)} 小时、${all.length} 个采样点）`,
+    reason: buildReason({ ready, spanHours, minHours, samples: all.length, coverage }),
+    // 进度信息给看板画进度条
+    progress_pct: Math.min(100, Math.round((spanHours / minHours) * 1000) / 10),
+    start_at: new Date(startAt).toISOString(),
+    end_at: new Date(endAt).toISOString(),
     span_hours: round(spanHours),
+    min_hours: minHours,
     samples: all.length,
+    // expected_samples 是「按已过时长应有的样本数」，与覆盖率同一口径
+    expected_samples: elapsedExpected,
+    expected_full: fullExpected,
+    coverage_pct: coverage,
     first_sample: new Date(first).toISOString(),
     last_sample: new Date(last).toISOString(),
-    min_hours: minHours,
     min_samples: BASELINE_MIN_SAMPLES,
+    min_coverage: BASELINE_MIN_COVERAGE,
     stats,
     recommendations,
   }
+}
+
+/** 用一句话说清当前状态，给看板直接显示。 */
+function buildReason({ ready, spanHours, minHours, samples, coverage }) {
+  if (ready) return `已采集 ${spanHours.toFixed(1)} 小时 · ${samples} 个样本 · 覆盖率 ${coverage}%`
+  if (spanHours < minHours) {
+    return `还需采集 ${(minHours - spanHours).toFixed(1)} 小时`
+      + `（已 ${spanHours.toFixed(1)} / ${minHours} 小时）`
+  }
+  if (samples < BASELINE_MIN_SAMPLES) {
+    return `样本不足：${samples} / ${BASELINE_MIN_SAMPLES}`
+  }
+  return `覆盖率不足：${coverage}%（需要 ${BASELINE_MIN_COVERAGE}%），采集器可能中断过，建议重新采集`
 }
 
 function emptyResult(minHours, now, reason) {
   return {
     ready: false,
     reason,
+    progress_pct: 0,
+    start_at: null,
+    end_at: null,
     span_hours: 0,
     samples: 0,
+    expected_samples: 0,
+    coverage_pct: 0,
     first_sample: null,
     last_sample: null,
     min_hours: minHours,
     min_samples: BASELINE_MIN_SAMPLES,
+    min_coverage: BASELINE_MIN_COVERAGE,
     stats: {},
     recommendations: {},
   }
