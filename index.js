@@ -17,6 +17,7 @@ import z from '@deepseek-ai/schemastery'
 
 import { Sampler } from './src/sampler.js'
 import { probeCapabilities } from './src/collector.js'
+import { buildTrend } from './src/trend.js'
 import * as A from './src/alert.js'
 
 export const name = 'dsh-server-monitor'
@@ -211,13 +212,15 @@ export async function apply(ctx, config) {
       })
       lastRecord = rec
       lastError = null
-      await writeMetrics(rec)
 
       const state = await A.loadState(dataDir)
 
-      // TCP 重传率走滑动窗口，写进记录供判定使用
+      // TCP 重传率走滑动窗口，写进记录供判定与趋势图使用。
+      // 必须在 writeMetrics 之前算好，否则落盘记录里这个字段永远是空的。
       const rt = A.rollingRetrans(state, rec.net?.tcp)
       if (rec.net?.tcp) rec.net.tcp.retrans_pct = rt
+
+      await writeMetrics(rec)
 
       const cfg = alertConfigOf(config)
       cfg.thresholds = thresholds
@@ -339,6 +342,22 @@ export async function apply(ctx, config) {
         if (!isLoopback(req)) return json(res, 403, { error: 'loopback-only' })
         const items = await listIncidents(dataDir, 30)
         return json(res, 200, { count: items.length, incidents: items })
+      },
+    },
+    {
+      path: `${ROUTE_PREFIX}/trend`,
+      async handler(req, res) {
+        if (!isLoopback(req)) return json(res, 403, { error: 'loopback-only' })
+        const url = new URL(req.url || '/', 'http://dsh.invalid')
+        const range = url.searchParams.get('range') || '24h'
+        const raw = url.searchParams.get('metrics')
+        const metrics = raw ? raw.split(',').map((s) => s.trim()).filter(Boolean) : undefined
+        try {
+          const trend = await buildTrend({ dataDir, range, metrics, thresholds })
+          return json(res, 200, trend)
+        } catch (e) {
+          return json(res, 500, { error: String(e?.message || e) })
+        }
       },
     },
     {

@@ -59,6 +59,12 @@ window.__ModuleLoader__.load({
       updated: '更新于 {time}',
       pushLog: '最近推送',
       noPush: '暂无推送记录',
+      diskNone: '没有可用的挂载点',
+      diskDetail: '{n} 块盘 · {used} / {total} · 余 {free} · inode {inode}%',
+      diskWorst: '最满 {mount} {pct}%',
+      trend: '历史趋势',
+      trendError: '趋势数据读取失败：{msg}',
+      trendMeta: '{n} 个采样点，聚合为 {buckets} 个点（每点 {bucket} 分钟）',
     }
     const en = {
       nav: 'Server',
@@ -105,6 +111,12 @@ window.__ModuleLoader__.load({
       updated: 'Updated {time}',
       pushLog: 'Recent pushes',
       noPush: 'No pushes yet',
+      diskNone: 'No mounted filesystem',
+      diskDetail: '{n} disks · {used} / {total} · {free} free · inode {inode}%',
+      diskWorst: 'fullest {mount} {pct}%',
+      trend: 'History',
+      trendError: 'Could not load history: {msg}',
+      trendMeta: '{n} samples aggregated into {buckets} points ({bucket} min each)',
     }
 
     const METRIC_LABELS = {
@@ -182,14 +194,79 @@ window.__ModuleLoader__.load({
       return d === 0 ? String(Math.round(n)) : n.toFixed(d)
     }
 
-    function Card({ label, value, unit, detail, pct, tone }) {
+    function Card({ label, value, unit, detail, pct, tone, sub }) {
       return h('div', { style: S.card },
         h('div', { style: S.cardLabel }, label),
         h('div', { style: S.big }, value,
           unit ? h('span', { style: { fontSize: '13px', opacity: 0.6 } }, ` ${unit}`) : null),
         pct !== undefined ? h('div', { style: S.bar }, h('div', { style: S.barFill(pct, tone) })) : null,
         detail ? h('div', { style: S.small }, detail) : null,
+        sub ? h('div', { style: { fontSize: '11px', color: '#c07f18', marginTop: '3px' } }, sub) : null,
       )
+    }
+
+    /**
+     * 磁盘卡片：合并成一张，与 CPU/内存/网络并列。
+     *
+     * 不罗列每个挂载点——一台机器可能挂十几个目录，全铺出来会把首屏撑爆。
+     * 只显示「最满的那一块」作为代表，详情里给出用了多少块盘、最低余量。
+     * 阈值判定仍然是逐挂载点的（归因里能点出具体目录），这里只做概览。
+     */
+    function DiskCard({ disks, t }) {
+      const valid = (disks || []).filter((d) => d.used_pct !== null && d.used_pct !== undefined)
+      if (valid.length === 0) {
+        return h(Card, { label: t('disk'), value: '—', detail: t('diskNone') })
+      }
+
+      // 按块设备去重：/、/tmp、/var/tmp 往往是同一个分区（/dev/nvme0n1p2），
+      // 直接求和会把同一块盘算好几遍，总容量严重虚高（本机实测 51.9T vs 实际 33T）。
+      // 同一块盘有多个挂载点时，只保留路径最短的那个（通常就是根挂载点）。
+      const byDev = new Map()
+      for (const d of valid) {
+        const key = d.block_dev || d.dev || d.mount
+        const prev = byDev.get(key)
+        if (!prev || d.mount.length < prev.mount.length) byDev.set(key, d)
+      }
+      const uniq = [...byDev.values()]
+
+      // 合计口径：所有不同块设备的已用 / 总容量
+      const totalBytes = uniq.reduce((a, d) => a + (d.total_bytes || 0), 0)
+      const usedBytes = uniq.reduce((a, d) => a + (d.used_bytes || 0), 0)
+      const availBytes = uniq.reduce((a, d) => a + (d.avail_bytes || 0), 0)
+      const usedPct = totalBytes > 0 ? (usedBytes / totalBytes) * 100 : 0
+
+      // inode 取所有挂载点里最紧的那个
+      const inodeMax = valid
+        .filter((d) => d.inode_pct !== null && d.inode_pct !== undefined)
+        .reduce((a, d) => Math.max(a, d.inode_pct), 0)
+
+      // 同时提示「最满的那块盘」——合计 9% 很健康，但某块盘可能已经 60%，
+      // 只看合计会漏掉单盘写满的风险。
+      const worst = uniq.reduce((a, b) => (b.used_pct > a.used_pct ? b : a))
+
+      const human = (bytes) => {
+        const g = bytes / 2 ** 30
+        return g >= 1024 ? `${(g / 1024).toFixed(1)} TiB` : `${g.toFixed(0)} GiB`
+      }
+
+      return h(Card, {
+        label: t('disk'),
+        value: fmt(usedPct, 1),
+        unit: '%',
+        pct: usedPct,
+        tone: usedPct > 85 ? '#d64545' : usedPct > 70 ? '#c07f18' : undefined,
+        detail: t('diskDetail', {
+          n: uniq.length,
+          used: human(usedBytes),
+          total: human(totalBytes),
+          free: human(availBytes),
+          inode: inodeMax ? fmt(inodeMax, 1) : '—',
+        }),
+        // 单盘告警：合计健康但某块盘偏高时，用副标题提示
+        sub: worst.used_pct >= 70
+          ? t('diskWorst', { mount: worst.mount, pct: fmt(worst.used_pct, 1) })
+          : null,
+      })
     }
 
     function UnitTable({ title, rows, valueFn, t }) {
@@ -413,6 +490,7 @@ window.__ModuleLoader__.load({
             pct: tcp.retrans_pct ? Math.min(100, tcp.retrans_pct * 20) : 0,
             detail: `${t('retrans')} · ${tcp.curr_estab ?? '—'} conn`,
           }),
+          h(DiskCard, { disks: rec.disks || [], t }),
         ),
 
         gpus.length > 0 ? h('div', { style: S.section },
@@ -426,17 +504,7 @@ window.__ModuleLoader__.load({
           }))),
         ) : null,
 
-        h('div', { style: S.section },
-          h('div', { style: S.sectionTitle }, t('disk')),
-          h('div', { style: S.row }, (rec.disks || []).filter((d) => d.used_pct !== null).map((d) => h(Card, {
-            key: d.mount,
-            label: d.mount,
-            value: fmt(d.used_pct, 1), unit: '%',
-            pct: d.used_pct,
-            tone: d.used_pct > 85 ? '#d64545' : d.used_pct > 70 ? '#c07f18' : undefined,
-            detail: `inode ${d.inode_pct === null ? '—' : fmt(d.inode_pct, 1) + '%'}`,
-          }))),
-        ),
+        h(TrendSection, { t, thresholds: data.thresholds }),
 
         h(UnitTable, {
           title: t('topCpu'), rows: rec.attr?.cpu_units,
@@ -490,17 +558,374 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function NavButton({ onClick, active, label }) {
-      return h('button', {
-        onClick, title: label, 'aria-label': label,
-        style: {
-          width: '100%', height: '32px', borderRadius: '8px', cursor: 'pointer',
-          border: 'none',
-          background: active ? 'var(--dsw-alias-bg-selected, rgba(128,128,128,.16))' : 'transparent',
-          color: 'inherit', display: 'flex', alignItems: 'center', justifyContent: 'center',
-          fontFamily: 'inherit', fontSize: '15px',
+
+    // ------------------------------------------------------------------
+    // 趋势图：纯 SVG 手写，不引入图表库（客户端插件只能 require React）
+    // ------------------------------------------------------------------
+
+    const RANGE_LABELS = {
+      '1h': '1 小时', '6h': '6 小时', '24h': '24 小时', '7d': '7 天', '30d': '30 天',
+    }
+    const CHART_COLORS = {
+      'cpu.util': '#3b82f6', 'mem.used_pct': '#8b5cf6', 'gpu.util': '#10b981',
+      'gpu.mem_pct': '#f59e0b', 'gpu.temp': '#ef4444', 'cpu.iowait': '#06b6d4',
+      'load.per_core': '#6366f1', 'swap.used_pct': '#ec4899', 'net.retrans_pct': '#14b8a6',
+      'net.rx_mbps': '#0ea5e9', 'net.tx_mbps': '#f97316', 'gpu.power_pct': '#a855f7',
+      'disk.used_pct': '#84cc16',
+    }
+    // 默认选中并在图例里排最前的 5 个核心指标
+    const DEFAULT_CHART_METRICS = [
+      'cpu.util', 'mem.used_pct', 'gpu.util', 'gpu.mem_pct', 'disk.used_pct',
+    ]
+    // 图例排序：核心指标排前，其余按这个顺序补在后面
+    const METRIC_PRIORITY = [
+      'cpu.util', 'mem.used_pct', 'gpu.util', 'gpu.mem_pct', 'disk.used_pct',
+      'cpu.iowait', 'load.per_core', 'swap.used_pct',
+      'net.retrans_pct', 'net.rx_mbps', 'net.tx_mbps',
+      'gpu.temp', 'gpu.power_pct',
+    ]
+    /** 按优先级排序：核心指标在前，未列出的按原顺序接在后面。 */
+    function sortMetrics(list) {
+      const rank = (m) => {
+        const i = METRIC_PRIORITY.indexOf(m)
+        return i === -1 ? METRIC_PRIORITY.length : i
+      }
+      return [...list].sort((a, b) => {
+        const d = rank(a) - rank(b)
+        return d !== 0 ? d : list.indexOf(a) - list.indexOf(b)
+      })
+    }
+
+    function chartNum(v, unit) {
+      if (v === null || v === undefined || Number.isNaN(v)) return '—'
+      const n = Number(v)
+      let s
+      if (Math.abs(n) >= 100) s = String(Math.round(n))
+      else if (Math.abs(n) >= 10) s = n.toFixed(1)
+      else s = n.toFixed(2)
+      return unit ? s + unit : s
+    }
+
+    function chartTime(ms, range) {
+      const d = new Date(ms)
+      const p = (n) => String(n).padStart(2, '0')
+      if (range === '7d' || range === '30d') return p(d.getMonth() + 1) + '-' + p(d.getDate())
+      return p(d.getHours()) + ':' + p(d.getMinutes())
+    }
+
+    /** 序列 → SVG path。遇到 null 断开，不把缺口连成直线。 */
+    function buildPath(values, xOf, yOf) {
+      let d = ''
+      let pen = false
+      for (let i = 0; i < values.length; i += 1) {
+        const v = values[i]
+        if (v === null || v === undefined) { pen = false; continue }
+        const x = xOf(i)
+        const y = yOf(v)
+        if (Number.isNaN(x) || Number.isNaN(y)) { pen = false; continue }
+        d += (pen ? 'L' : 'M') + x.toFixed(1) + ',' + y.toFixed(1)
+        pen = true
+      }
+      return d
+    }
+
+    /** 最大值向上取整到好看的刻度（1/2/5 × 10^n）。 */
+    function niceCeil(v) {
+      if (v <= 0) return 1
+      const exp = Math.floor(Math.log10(v))
+      const base = Math.pow(10, exp)
+      const norm = v / base
+      const mult = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10
+      return mult * base
+    }
+
+    function TrendChart({ data, range, selected, hoverIndex, onHover, height }) {
+      const W = 800
+      const H = height || 200
+      const padL = 44, padR = 12, padT = 10, padB = 22
+      const innerW = W - padL - padR
+      const innerH = H - padT - padB
+
+      const hasData = Boolean(data && data.timestamps && data.timestamps.length
+        && selected.some((m) => (data.series[m]?.avg || []).some((v) => v !== null)))
+
+      let yMax = 0
+      if (hasData) {
+        for (const m of selected) {
+          for (const v of data.series[m]?.max || []) {
+            if (v !== null && v > yMax) yMax = v
+          }
+          const th = data.meta?.[m]?.threshold
+          if (th && th.crit !== null && th.crit !== undefined && th.crit > yMax) yMax = th.crit
+        }
+      }
+      if (yMax <= 0) yMax = 1
+      const allPercent = selected.length > 0
+        && selected.every((m) => data?.meta?.[m]?.unit === '%')
+      yMax = allPercent ? Math.max(yMax, 100) : niceCeil(yMax)
+
+      const n = hasData ? data.timestamps.length : 0
+      const xOf = (i) => padL + (n <= 1 ? 0 : (i / (n - 1)) * innerW)
+      const yOf = (v) => padT + innerH - (Math.min(v, yMax) / yMax) * innerH
+
+      const yTicks = [0, 0.25, 0.5, 0.75, 1].map((f) => ({
+        y: padT + innerH - f * innerH,
+        label: chartNum(f * yMax, ''),
+      }))
+
+      const xTicks = []
+      if (hasData) {
+        const step = Math.max(1, Math.floor(n / 5))
+        for (let i = 0; i < n; i += step) {
+          xTicks.push({ x: xOf(i), label: chartTime(data.timestamps[i], range) })
+        }
+      }
+
+      const hover = (hoverIndex !== null && hoverIndex !== undefined && hasData)
+        ? { i: hoverIndex, x: xOf(hoverIndex) }
+        : null
+
+      const children = []
+      yTicks.forEach((tk, i) => {
+        children.push(h('line', {
+          key: 'gy' + i, x1: padL, x2: W - padR, y1: tk.y, y2: tk.y,
+          stroke: 'currentColor', strokeOpacity: 0.1, strokeWidth: 1,
+        }))
+        children.push(h('text', {
+          key: 'ty' + i, x: padL - 6, y: tk.y + 3.5, textAnchor: 'end',
+          fontSize: 10, fill: 'currentColor', fillOpacity: 0.45,
+        }, tk.label))
+      })
+      xTicks.forEach((tk, i) => {
+        children.push(h('text', {
+          key: 'tx' + i, x: tk.x, y: H - 6, textAnchor: 'middle',
+          fontSize: 10, fill: 'currentColor', fillOpacity: 0.45,
+        }, tk.label))
+      })
+      selected.forEach((m) => {
+        const th = data?.meta?.[m]?.threshold
+        if (!th || th.warn === null || th.warn === undefined) return
+        const y = yOf(th.warn)
+        children.push(h('line', {
+          key: 'th-' + m, x1: padL, x2: W - padR, y1: y, y2: y,
+          stroke: CHART_COLORS[m] || '#888', strokeOpacity: 0.35,
+          strokeWidth: 1, strokeDasharray: '4 4',
+        }))
+      })
+      if (hasData) {
+        selected.forEach((m) => {
+          const series = data.series[m]
+          if (!series) return
+          const d = buildPath(series.avg, xOf, yOf)
+          if (!d) return
+          children.push(h('path', {
+            key: 'p-' + m, d, fill: 'none',
+            stroke: CHART_COLORS[m] || '#888', strokeWidth: 1.6,
+            strokeLinejoin: 'round', strokeLinecap: 'round',
+            vectorEffect: 'non-scaling-stroke',
+          }))
+        })
+      }
+      if (hover) {
+        children.push(h('line', {
+          key: 'hv', x1: hover.x, x2: hover.x, y1: padT, y2: padT + innerH,
+          stroke: 'currentColor', strokeOpacity: 0.25, strokeWidth: 1,
+        }))
+        selected.forEach((m) => {
+          const v = data.series[m]?.avg?.[hover.i]
+          if (v === null || v === undefined) return
+          children.push(h('circle', {
+            key: 'dt-' + m, cx: hover.x, cy: yOf(v), r: 3,
+            fill: CHART_COLORS[m] || '#888',
+            stroke: 'var(--dsw-alias-bg-elevated, #fff)', strokeWidth: 1.5,
+          }))
+        })
+      }
+      if (!hasData) {
+        children.push(h('text', {
+          key: 'empty', x: W / 2, y: H / 2, textAnchor: 'middle',
+          fontSize: 12, fill: 'currentColor', fillOpacity: 0.4,
+        }, '这个时间范围内没有数据'))
+      }
+
+      return h('svg', {
+        viewBox: '0 0 ' + W + ' ' + H,
+        style: { width: '100%', height: H + 'px', display: 'block', overflow: 'visible' },
+        onMouseLeave: () => onHover && onHover(null),
+        onMouseMove: (e) => {
+          if (!hasData) return
+          const rect = e.currentTarget.getBoundingClientRect()
+          const px = ((e.clientX - rect.left) / rect.width) * W
+          const idx = Math.round(((px - padL) / innerW) * (n - 1))
+          if (onHover) onHover(Math.max(0, Math.min(n - 1, idx)))
         },
-      }, '🖥')
+      }, children)
+    }
+
+    function TrendLegend({ data, selected, hoverIndex, onToggle, metrics }) {
+      const hoverTs = (hoverIndex !== null && hoverIndex !== undefined && data?.timestamps)
+        ? data.timestamps[hoverIndex] : null
+      return h('div', {
+        style: { display: 'flex', flexWrap: 'wrap', gap: '6px 14px', alignItems: 'center', fontSize: '12px' },
+      },
+      (metrics || []).map((m) => {
+        const on = selected.includes(m)
+        const meta = data?.meta?.[m]
+        const v = (on && hoverIndex !== null && hoverIndex !== undefined)
+          ? data?.series?.[m]?.avg?.[hoverIndex] : null
+        return h('button', {
+          key: m,
+          onClick: () => onToggle && onToggle(m),
+          title: on ? '点击隐藏' : '点击显示',
+          style: {
+            display: 'flex', alignItems: 'center', gap: '6px',
+            padding: '3px 8px', borderRadius: '6px', cursor: 'pointer',
+            border: '1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.25))',
+            background: on ? 'var(--dsw-alias-bg-selected, rgba(128,128,128,.12))' : 'transparent',
+            color: 'inherit', fontFamily: 'inherit', fontSize: '12px',
+            opacity: on ? 1 : 0.45,
+          },
+        },
+        h('span', {
+          style: { width: '8px', height: '8px', borderRadius: '50%',
+            background: CHART_COLORS[m] || '#888', flexShrink: 0 },
+        }),
+        meta?.label || m,
+        (v !== null && v !== undefined) ? h('strong', {}, chartNum(v, meta?.unit || '')) : null,
+        )
+      }),
+      hoverTs ? h('span', {
+        style: { marginLeft: 'auto', opacity: 0.5, fontSize: '11px' },
+      }, new Date(hoverTs).toLocaleString('zh-CN', {
+        month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+      })) : null,
+      )
+    }
+
+    /** 趋势区块：范围切换 + 指标图例 + 图表。 */
+    function TrendSection({ t, thresholds }) {
+      const [range, setRange] = React.useState('24h')
+      const [selected, setSelected] = React.useState(DEFAULT_CHART_METRICS)
+      const [data, setData] = React.useState(null)
+      const [error, setError] = React.useState('')
+      const [hover, setHover] = React.useState(null)
+      const [loading, setLoading] = React.useState(false)
+
+      const load = React.useCallback(async (rng) => {
+        setLoading(true)
+        try {
+          const res = await fetch(API + '/trend?range=' + encodeURIComponent(rng), {
+            credentials: 'same-origin',
+          })
+          if (!res.ok) throw new Error('HTTP ' + res.status)
+          const d = await res.json()
+          setData(d)
+          setError('')
+        } catch (e) {
+          setError(String(e?.message ?? e))
+        } finally {
+          setLoading(false)
+        }
+      }, [])
+
+      React.useEffect(() => { load(range) }, [range, load])
+
+      // 数据里出现新的 GPU 指标时，默认把它们加进来
+      React.useEffect(() => {
+        if (!data?.meta) return
+        const avail = Object.keys(data.meta)
+        setSelected((cur) => {
+          const keep = cur.filter((m) => avail.includes(m))
+          if (keep.length > 0) return keep
+          // 首次加载：核心指标里这台机器真有的全部选中
+          return DEFAULT_CHART_METRICS.filter((m) => avail.includes(m))
+        })
+      }, [data?.meta])
+
+      const toggle = (m) => {
+        setSelected((cur) => (cur.includes(m) ? cur.filter((x) => x !== m) : [...cur, m]))
+      }
+
+      const allMetrics = sortMetrics(data?.meta ? Object.keys(data.meta) : DEFAULT_CHART_METRICS)
+
+      return h('div', { style: S.section },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
+          h('div', { style: S.sectionTitle }, t('trend')),
+          h('div', { style: { display: 'flex', gap: '4px', marginLeft: 'auto' } },
+            Object.keys(RANGE_LABELS).map((k) => h('button', {
+              key: k,
+              onClick: () => { setRange(k); setHover(null) },
+              style: {
+                ...S.btn,
+                padding: '3px 9px',
+                background: range === k
+                  ? 'var(--dsw-alias-bg-selected, rgba(128,128,128,.16))'
+                  : 'transparent',
+                opacity: range === k ? 1 : 0.6,
+              },
+            }, RANGE_LABELS[k]))),
+        ),
+        error ? h('div', { style: S.notice }, t('trendError', { msg: error })) : null,
+        h(TrendLegend, {
+          data, selected, hoverIndex: hover, onToggle: toggle, metrics: allMetrics,
+        }),
+        h(TrendChart, {
+          data, range, selected, hoverIndex: hover, onHover: setHover, height: 220,
+        }),
+        h('div', { style: S.small },
+          loading ? t('loading')
+            : data
+              ? t('trendMeta', {
+                n: data.sample_count,
+                buckets: data.points,
+                bucket: Math.max(1, Math.round((data.bucket_ms || 0) / 60000)),
+              })
+              : ''),
+      )
+    }
+
+    /**
+     * 侧边栏面板图标。
+     *
+     * 必须与 DSH 原生面板（插件、自动化任务）对齐：
+     *   - 尺寸由 sidebar 传入（展开 16、收起 18），不能写死
+     *   - 必须是行的「直接图标子元素」，不能包 span，否则会变成行内基线而比文字高
+     *   - 用 currentColor 继承前景色，深浅主题自动适配
+     *   - 无障碍标签由 sidebar 自己提供，这里 aria-hidden
+     *
+     * 图形：一块显示器 + 三根高度递增的柱子（监控/趋势的通用隐喻），
+     * 描边 1.6 在 16px 下仍然清晰，不会糊成一团。
+     */
+    function ServerIcon({ size = 16 }) {
+      return h('svg', {
+        width: size, height: size, viewBox: '0 0 16 16',
+        fill: 'none', 'aria-hidden': 'true', focusable: 'false',
+        style: { display: 'block', flexShrink: 0 },
+      },
+      h('rect', {
+        x: 1.4, y: 2.6, width: 13.2, height: 8.6, rx: 1.6,
+        stroke: 'currentColor', strokeWidth: 1.4,
+      }),
+      h('rect', { x: 4.1, y: 6.1, width: 1.7, height: 3.6, rx: 0.5, fill: 'currentColor', opacity: 0.95 }),
+      h('rect', { x: 7.15, y: 4.6, width: 1.7, height: 5.1, rx: 0.5, fill: 'currentColor', opacity: 0.7 }),
+      h('rect', { x: 10.2, y: 5.5, width: 1.7, height: 4.2, rx: 0.5, fill: 'currentColor', opacity: 0.5 }),
+      h('path', {
+        d: 'M6.2 13.6h3.6', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round',
+      }),
+      )
+    }
+
+    /**
+     * 侧边栏入口。
+     *
+     * sidebar.panellist 是「全局面板图标」槽位，宿主自己把内容渲染成导航行里的
+     * 图标位（按钮、无障碍标签、选中态背景都由宿主负责）。
+     * 所以这里必须直接返回 svg，不能包 span/div——
+     * 包一层会让它变成行内盒的基线，图标比文字高出几像素，与原生面板对不齐。
+     * 参考 DSH 自带的 TaskManagerIcon 与 PluginsPanelIcon。
+     */
+    function NavButton({ size }) {
+      return h(ServerIcon, { size: size || 16 })
     }
 
     return {

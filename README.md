@@ -85,6 +85,32 @@ Three mistakes this deliberately avoids:
 If the top unit accounts for less than 40% of the total, the alert says "multiple sources"
 instead of inventing a culprit.
 
+## The disk card
+
+The disk card shows one aggregate number: used space across all **distinct block devices**
+divided by their total capacity. It is not the fullest mount.
+
+Deduplication matters here: `/`, `/tmp`, `/var/tmp` and similar paths are frequently the same
+partition, so summing every mount counts one disk several times — on the machine this was
+written on, that inflated 46.7 TiB of real capacity into 51.9 TiB.
+
+A healthy aggregate can still hide a full disk, so when any single device crosses 70% the card
+adds a warning line naming the fullest mount. The trend chart's disk series uses the same
+aggregate, so the card and the chart never disagree.
+
+## History
+
+The panel keeps a trend chart above the incidents list. Pick a window — 1 hour, 6 hours,
+24 hours, 7 days or 30 days — and toggle any of 13 metrics on or off from the legend.
+Hovering shows the value at that moment; dashed lines mark the configured warn threshold.
+
+Raw samples are about 25 KB each, so seven days is roughly 250 MB. The Host aggregates them
+server-side into a fixed number of buckets (120–360 points) and returns both the mean and the
+peak per bucket, which keeps the response around 60 KB regardless of the window.
+
+Gaps stay gaps: a bucket with no samples is `null`, not zero, so a stopped collector shows a
+break in the line instead of a fake drop to the bottom.
+
 ## Thresholds
 
 Defaults, editable in the panel or in `$DSH_HOME/dsh-server-monitor/thresholds.json`:
@@ -163,6 +189,8 @@ Override in `cordis.patch.yml` if you need to:
   For whole-machine failure detection, use an external monitor.
 - **PSS requires root** for exact per-process memory. Containers are unaffected because they use cgroup.
 - **Linux only.** On macOS the plugin starts but only reports memory and load.
+- **Trend history is limited to the retention window.** Metrics older than 14 days are deleted,
+  so the 30-day view only shows what is still on disk.
 - **Not a replacement for Prometheus.** No long-term TSDB, no PromQL, no dashboards beyond the panel.
 
 ## Development
