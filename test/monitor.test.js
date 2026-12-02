@@ -235,3 +235,65 @@ test('readGpus 在无 nvidia-smi 时返回空数组', async () => {
   const gpus = await C.readGpus()
   assert.ok(Array.isArray(gpus))
 })
+
+test('attributeMemory 每个 unit 都带 pids', async () => {
+  // 早期版本只给 CPU/GPU 归因收集了 pids，内存表因此显示「—」
+  const procs = [
+    { pid: 101, comm: 'svc', utime: 0, stime: 0, rss_pages: 100, num_threads: 1 },
+    { pid: 102, comm: 'svc', utime: 0, stime: 0, rss_pages: 100, num_threads: 1 },
+  ]
+  const cgroups = new Map([[101, '/system.slice/svc.service'], [102, '/system.slice/svc.service']])
+  const units = await A.attributeMemory(procs, cgroups, { pss: false })
+  assert.equal(units.length, 1)
+  assert.ok(Array.isArray(units[0].pids), 'pids 必须是数组')
+  assert.deepEqual(units[0].pids, [101, 102], '应包含两个进程的 pid')
+})
+
+test('attributeMemory 容器 unit 也带 pids', async () => {
+  const cid = 'b'.repeat(64)
+  const cg = `/system.slice/docker-${cid}.scope`
+  const procs = [{ pid: 201, comm: 'py', utime: 0, stime: 0, rss_pages: 100, num_threads: 1 }]
+  const units = await A.attributeMemory(procs, new Map([[201, cg]]), { pss: false })
+  assert.equal(units.length, 1)
+  assert.equal(units[0].type, 'container')
+  assert.deepEqual(units[0].pids, [201])
+})
+
+test('attributeCpu 挑出主进程：父进程不在组内的那个', () => {
+  // 模拟 vLLM 的进程树：32734 是入口，其余都是它的后代
+  const prev = new Map()
+  const cur = [
+    { pid: 32734, comm: 'python', ppid: 32710, utime: 100, stime: 0, rss_pages: 1, num_threads: 1 },
+    { pid: 37194, comm: 'Engine', ppid: 32734, utime: 50, stime: 0, rss_pages: 1, num_threads: 1 },
+    { pid: 37685, comm: 'Worker', ppid: 37194, utime: 20, stime: 0, rss_pages: 1, num_threads: 1 },
+  ]
+  for (const p of cur) prev.set(p.pid, { ...p, utime: 0, stime: 0 })
+  const cgroups = new Map(cur.map((p) => [p.pid, '/system.slice/docker-' + 'a'.repeat(64) + '.scope']))
+  const r = A.attributeCpu(prev, cur, 1, 4, cgroups)
+  assert.equal(r.units.length, 1)
+  assert.equal(r.units[0].main_pid, 32734, '入口进程的 ppid 不在组内')
+  assert.equal(r.units[0].pids.length, 3, 'pids 仍保留全部')
+})
+
+test('attributeCpu 组内没有根时退化取第一个', () => {
+  // 极端情况：所有进程的 ppid 都在组内（环形或数据异常）
+  const prev = new Map()
+  const cur = [
+    { pid: 10, comm: 'a', ppid: 11, utime: 10, stime: 0, rss_pages: 1, num_threads: 1 },
+    { pid: 11, comm: 'a', ppid: 10, utime: 10, stime: 0, rss_pages: 1, num_threads: 1 },
+  ]
+  for (const p of cur) prev.set(p.pid, { ...p, utime: 0, stime: 0 })
+  const cgroups = new Map([[10, '/system.slice/x.service'], [11, '/system.slice/x.service']])
+  const r = A.attributeCpu(prev, cur, 1, 4, cgroups)
+  assert.ok(r.units[0].main_pid !== null && r.units[0].main_pid !== undefined, '应退化取一个，而不是 null')
+})
+
+test('attributeMemory 也给出 main_pid', async () => {
+  const procs = [
+    { pid: 100, comm: 'svc', ppid: 1, utime: 0, stime: 0, rss_pages: 10, num_threads: 1 },
+    { pid: 101, comm: 'svc', ppid: 100, utime: 0, stime: 0, rss_pages: 10, num_threads: 1 },
+  ]
+  const cgroups = new Map([[100, '/system.slice/svc.service'], [101, '/system.slice/svc.service']])
+  const units = await A.attributeMemory(procs, cgroups, { pss: false })
+  assert.equal(units[0].main_pid, 100, 'ppid=1 不在组内，100 是主进程')
+})

@@ -22,6 +22,8 @@ window.__ModuleLoader__.load({
       noData: '还没有采集数据，首个采样点会在插件启动后约 2 秒内产生。',
       stale: '数据已 {min} 分钟未更新',
       error: '采集错误：{msg}',
+      overview: '实时概览',
+      overview: 'Overview',
       cpu: 'CPU',
       mem: '内存',
       gpu: 'GPU',
@@ -33,10 +35,13 @@ window.__ModuleLoader__.load({
       swap: 'Swap',
       retrans: 'TCP 重传',
       cores: '核',
+      topTitle: '资源占用 TOP',
       topCpu: 'CPU 占用 TOP',
       topMem: '内存占用 TOP',
       topGpu: 'GPU 占用 TOP',
       service: '服务',
+      share: 'Usage',
+      pidHint: '主进程 PID；+N 表示还有 N 个子进程',
       type: '类型',
       value: '数值',
       incidents: '告警事件',
@@ -64,7 +69,8 @@ window.__ModuleLoader__.load({
       diskWorst: '最满 {mount} {pct}%',
       baselineCollecting: '正在积累基线',
       baselineReady: '基线采集完成',
-      baselineHide: '隐藏',
+      baselineHide: '收起',
+      baselineShow: '展开基线采集状态',
       baselineCollapse: '收起',
       baselineReview: '查看建议（{n} 项与当前不同）',
       baselineApplyChanged: '应用 {n} 项变更',
@@ -108,10 +114,13 @@ window.__ModuleLoader__.load({
       swap: 'Swap',
       retrans: 'TCP retrans',
       cores: 'cores',
+      topTitle: 'Resource TOP',
       topCpu: 'Top CPU',
-      topMem: 'Top memory',
+      topMem: 'Top Memory',
       topGpu: 'Top GPU',
       service: 'Service',
+      share: 'Usage',
+      pidHint: 'Main process PID; +N counts its child processes',
       type: 'Type',
       value: 'Value',
       incidents: 'Incidents',
@@ -138,7 +147,8 @@ window.__ModuleLoader__.load({
       diskWorst: 'fullest {mount} {pct}%',
       baselineCollecting: 'Building a baseline',
       baselineReady: 'Baseline ready',
-      baselineHide: 'Hide',
+      baselineHide: 'Collapse',
+      baselineShow: 'Show baseline status',
       baselineCollapse: 'Collapse',
       baselineReview: 'Review suggestions ({n} differ)',
       baselineApplyChanged: 'Apply {n} changes',
@@ -192,7 +202,22 @@ window.__ModuleLoader__.load({
       big: { fontSize: '22px', fontWeight: 600, lineHeight: 1.2 },
       small: { fontSize: '11px', opacity: 0.6, marginTop: '4px' },
       section: { display: 'flex', flexDirection: 'column', gap: '8px' },
-      sectionTitle: { fontSize: '13px', fontWeight: 600, margin: '4px 0 0' },
+      // 每个大区块的外框卡片
+      panel: {
+        display: 'flex', flexDirection: 'column', gap: '10px',
+        border: '1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.25))',
+        borderRadius: '10px', padding: '14px 16px',
+        background: 'var(--dsw-alias-bg-elevated, transparent)',
+      },
+      panelHeader: {
+        display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap',
+      },
+      sectionTitle: { fontSize: '13px', fontWeight: 600, margin: 0 },
+      subTitle: { fontSize: '12px', fontWeight: 600, opacity: 0.75, marginTop: '2px' },
+      divider: {
+        height: '1px', margin: '6px 0',
+        background: 'var(--dsw-alias-border-subtle, rgba(128,128,128,.25))',
+      },
       table: { width: '100%', borderCollapse: 'collapse', fontSize: '12px' },
       th: {
         textAlign: 'left', padding: '6px 8px', opacity: 0.6, fontWeight: 500,
@@ -313,23 +338,84 @@ window.__ModuleLoader__.load({
       })
     }
 
-    function UnitTable({ title, rows, valueFn, t }) {
+    /** 一张排行表；外框与标题由调用方的卡片负责。 */
+    /**
+     * 排行表：服务名、类型、PID、数值、占比。
+     *
+     * 占比 = 该项数值 / 本表所有项数值之和，用进度条 + 百分比显示，
+     * 一眼能看出「是不是这一项独大」。PID 只列前几个，多进程服务显示 +N。
+     */
+    function UnitTable({ rows, valueFn, valueOf, total, t }) {
       if (!rows || rows.length === 0) return null
-      return h('div', { style: S.section },
-        h('div', { style: S.sectionTitle }, title),
-        h('table', { style: S.table },
-          h('thead', null, h('tr', null,
-            h('th', { style: S.th }, t('service')),
-            h('th', { style: S.th }, t('type')),
-            h('th', { style: S.th }, t('value')),
-          )),
-          h('tbody', null, rows.map((u, i) => h('tr', { key: i },
+
+      // 分母由调用方传入（全机总量），这样占比的含义是「占整台机器的多少」，
+      // 而不是「占这张表里的多少」。
+      // 表头与内容必须同对齐：数值列与 Usage 列右对齐，
+      // 否则表头贴左、数字贴右，看起来就是「标题和内容没对齐」。
+      const thR = { ...S.th, textAlign: 'right' }
+      return h('table', { style: S.table },
+        h('thead', null, h('tr', null,
+          h('th', { style: S.th }, t('service')),
+          h('th', { style: S.th }, t('type')),
+          h('th', { style: { ...S.th, width: '88px' }, title: t('pidHint') }, 'PID'),
+          h('th', { style: { ...thR, width: '96px' } }, t('value')),
+          h('th', { style: { ...thR, width: '72px' } }, t('share')),
+        )),
+        h('tbody', null, rows.map((u, i) => {
+          const v = Number(valueOf(u)) || 0
+          const pct = total > 0 ? (v / total) * 100 : 0
+          // 只显示主进程 PID，其余折叠成 +N。
+          // 一个服务/容器本来就是一串父子进程，列一串数字对用户没有用：
+          // 真要干预时只能用最顶层那个。
+          const pids = u.pids || []
+          const mainPid = u.main_pid ?? (pids.length > 0 ? pids[0] : null)
+          const extra = pids.length > 1 ? pids.length - 1 : 0
+          const pidText = mainPid === null
+            ? '—'
+            : String(mainPid) + (extra > 0 ? ` +${extra}` : '')
+          return h('tr', { key: i },
             h('td', { style: S.td }, u.name, u.image ? h('div', { style: S.mono }, u.image) : null),
             h('td', { style: S.td }, u.type),
-            h('td', { style: S.td }, valueFn(u)),
-          ))),
-        ),
+            h('td', { style: { ...S.td, ...S.mono, opacity: 0.75, width: '88px' } }, pidText),
+            h('td', { style: { ...S.td, textAlign: 'right', width: '96px' } }, valueFn(u)),
+            h('td', { style: { ...S.td, textAlign: 'right', opacity: 0.8, width: '72px' } },
+              pct >= 10 ? pct.toFixed(1) + '%' : pct.toFixed(2) + '%'),
+          )
+        })),
       )
+    }
+
+    /** 资源占用排行：三张表合成一张卡片。 */
+    function TopPanel({ rec, t }) {
+      const cpuRows = rec.attr?.cpu_units || []
+      const memRows = rec.attr?.mem_units || []
+      const gpuRows = rec.attr?.gpu_units || []
+      if (cpuRows.length === 0 && memRows.length === 0 && gpuRows.length === 0) return null
+
+      // 全机总量：占比的含义是「占整台机器的多少」
+      const ncpu = Number(rec.ncpu) || 0
+      const memTotal = Number(rec.mem?.total) || 0
+      const gpuTotal = (rec.gpu || []).reduce((a, g) => a + (Number(g.mem_total_mb) || 0), 0)
+
+      // 三组用分割线隔开，每组 = 小标题 + 表格。
+      // 小标题与表格必须一起返回：早期版本只返回了标题，表格被丢掉，页面上只剩标题。
+      const groups = [
+        ['topCpu', cpuRows, (u) => `${fmt(u.cpu_cores, 2)} ${t('cores')}`, (u) => u.cpu_cores, ncpu],
+        ['topMem', memRows, (u) => `${fmt((u.mem_bytes || 0) / 2 ** 30, 1)} GiB`, (u) => u.mem_bytes, memTotal],
+        ['topGpu', gpuRows, (u) => `${fmt((u.gpu_mem_mb || 0) / 1024, 1)} GiB`, (u) => u.gpu_mem_mb, gpuTotal],
+      ].filter(([, rows]) => rows.length > 0)
+
+      const children = [h('div', { style: S.panelHeader }, h('div', { style: S.sectionTitle }, t('topTitle')))]
+      groups.forEach(([label, rows, valueFn, valueOf, total], i) => {
+        // 第一组之前不加线，之后每组前加一条
+        if (i > 0) children.push(h('div', { key: `hr-${label}`, style: S.divider }))
+        children.push(h('div', { key: label, style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+          h('div', { style: S.subTitle }, t(label)),
+          h(UnitTable, { rows, valueFn, valueOf, total, t }),
+        ))
+      })
+
+      return h('div', { style: S.panel }, children)
     }
 
     function TargetPicker({ targets, available, current, onSave, t }) {
@@ -338,13 +424,13 @@ window.__ModuleLoader__.load({
       React.useEffect(() => { setSel(current || '') }, [current])
 
       if (!available) {
-        return h('div', { style: S.section },
-          h('div', { style: S.sectionTitle }, t('target')),
+        return h('div', { style: S.panel },
+          h('div', { style: S.panelHeader }, h('div', { style: S.sectionTitle }, t('target'))),
           h('div', { style: S.notice }, t('noTargets')),
         )
       }
-      return h('div', { style: S.section },
-        h('div', { style: S.sectionTitle }, t('target')),
+      return h('div', { style: S.panel },
+        h('div', { style: S.panelHeader }, h('div', { style: S.sectionTitle }, t('target'))),
         h('div', { style: S.small }, t('targetHint')),
         h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
           h('select', {
@@ -400,7 +486,16 @@ window.__ModuleLoader__.load({
         return () => { alive = false }
       }, [])
 
-      if (!data || dismissed) return null
+      if (!data) return null
+
+      // 隐藏只是收起，不销毁——否则基线还没满时用户点一次就再也看不到进度，
+      // 只能刷新页面才能恢复。收起后保留一行可点开的入口。
+      if (dismissed) {
+        return h('div', {
+          style: { ...S.small, cursor: 'pointer', opacity: 0.6, display: 'flex', gap: '6px', alignItems: 'center' },
+          onClick: () => setDismissed(false),
+        }, h('span', null, '📊'), t('baselineShow'))
+      }
 
       const recs = Object.entries(data.recommendations || {})
       const changed = recs.filter(([, v]) => v.changed)
@@ -526,8 +621,8 @@ window.__ModuleLoader__.load({
       hint ? h('span', { style: { fontSize: '11px', opacity: 0.5 } }, hint) : null,
       )
 
-      return h('div', { style: S.section },
-        h('div', { style: S.sectionTitle }, t('policy')),
+      return h('div', { style: S.panel },
+        h('div', { style: S.panelHeader }, h('div', { style: S.sectionTitle }, t('policy'))),
         h('div', { style: S.small }, t('policyHint')),
         h('div', { style: { display: 'flex', gap: '18px', flexWrap: 'wrap', alignItems: 'flex-start' } },
           field('dailyLimit', t('policyDailyLimit'), t('policyDailyLimitHint'), { min: 0, max: 1000 }),
@@ -573,8 +668,8 @@ window.__ModuleLoader__.load({
         setStatus('')
       }
 
-      return h('div', { style: S.section },
-        h('div', { style: S.sectionTitle }, t('thresholds')),
+      return h('div', { style: S.panel },
+        h('div', { style: S.panelHeader }, h('div', { style: S.sectionTitle }, t('thresholds'))),
         h('div', { style: S.small }, t('thresholdsHint', { sec: intervalSec })),
         h('table', { style: S.table },
           h('thead', null, h('tr', null,
@@ -719,53 +814,45 @@ window.__ModuleLoader__.load({
         data.error ? h('div', { style: S.notice }, t('error', { msg: data.error })) : null,
 
 
-        h('div', { style: S.row },
-          h(Card, {
-            label: t('cpu'), value: fmt(cpu.util, 1), unit: '%', pct: cpu.util,
-            detail: `${t('iowait')} ${fmt(cpu.iowait, 1)}% · ${t('load')} ${fmt(rec.load?.load1, 2)}`,
-          }),
-          h(Card, {
-            label: t('mem'), value: fmt(mem.used_pct, 1), unit: '%', pct: mem.used_pct,
-            detail: `${t('avail')} ${fmt((mem.avail || 0) / 2 ** 30, 0)} GiB`
-              + (mem.swap_used_pct !== null && mem.swap_used_pct !== undefined
-                ? ` · ${t('swap')} ${fmt(mem.swap_used_pct, 0)}%` : ''),
-          }),
-          h(Card, {
-            label: t('net'), value: fmt(tcp.retrans_pct, 2), unit: '%',
-            pct: tcp.retrans_pct ? Math.min(100, tcp.retrans_pct * 20) : 0,
-            detail: `${t('retrans')} · ${tcp.curr_estab ?? '—'} conn`,
-          }),
-          h(DiskCard, { disks: rec.disks || [], t }),
+        // 实时概览：主机四卡与 GPU 放在同一张大卡片里，避免 GPU 只有小卡片没有归属
+        h('div', { style: S.panel },
+          h('div', { style: S.panelHeader }, h('div', { style: S.sectionTitle }, t('overview'))),
+          h('div', { style: S.row },
+            h(Card, {
+              label: t('cpu'), value: fmt(cpu.util, 1), unit: '%', pct: cpu.util,
+              detail: `${t('iowait')} ${fmt(cpu.iowait, 1)}% · ${t('load')} ${fmt(rec.load?.load1, 2)}`,
+            }),
+            h(Card, {
+              label: t('mem'), value: fmt(mem.used_pct, 1), unit: '%', pct: mem.used_pct,
+              detail: `${t('avail')} ${fmt((mem.avail || 0) / 2 ** 30, 0)} GiB`
+                + (mem.swap_used_pct !== null && mem.swap_used_pct !== undefined
+                  ? ` · ${t('swap')} ${fmt(mem.swap_used_pct, 0)}%` : ''),
+            }),
+            h(Card, {
+              label: t('net'), value: fmt(tcp.retrans_pct, 2), unit: '%',
+              pct: tcp.retrans_pct ? Math.min(100, tcp.retrans_pct * 20) : 0,
+              detail: `${t('retrans')} · ${tcp.curr_estab ?? '—'} conn`,
+            }),
+            h(DiskCard, { disks: rec.disks || [], t }),
+          ),
+          gpus.length > 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+            h('div', { style: S.subTitle }, t('gpu')),
+            h('div', { style: S.row }, gpus.map((g) => h(Card, {
+              key: g.index,
+              label: `GPU ${g.index}`,
+              value: fmt(g.mem_used_pct, 1), unit: '%',
+              pct: g.mem_used_pct,
+              detail: `util ${fmt(g.util_pct, 0)}% · ${fmt(g.temp_c, 0)}°C · ${fmt(g.power_w, 0)}W`,
+            }))),
+          ) : null,
         ),
-
-        gpus.length > 0 ? h('div', { style: S.section },
-          h('div', { style: S.sectionTitle }, t('gpu')),
-          h('div', { style: S.row }, gpus.map((g) => h(Card, {
-            key: g.index,
-            label: `GPU ${g.index}`,
-            value: fmt(g.mem_used_pct, 1), unit: '%',
-            pct: g.mem_used_pct,
-            detail: `util ${fmt(g.util_pct, 0)}% · ${fmt(g.temp_c, 0)}°C · ${fmt(g.power_w, 0)}W`,
-          }))),
-        ) : null,
 
         h(TrendSection, { t, thresholds: data.thresholds }),
 
-        h(UnitTable, {
-          title: t('topCpu'), rows: rec.attr?.cpu_units,
-          valueFn: (u) => `${fmt(u.cpu_cores, 2)} ${t('cores')}`, t,
-        }),
-        h(UnitTable, {
-          title: t('topMem'), rows: rec.attr?.mem_units,
-          valueFn: (u) => `${fmt((u.mem_bytes || 0) / 2 ** 30, 1)} GiB`, t,
-        }),
-        h(UnitTable, {
-          title: t('topGpu'), rows: rec.attr?.gpu_units,
-          valueFn: (u) => `${fmt((u.gpu_mem_mb || 0) / 1024, 1)} GiB`, t,
-        }),
+        h(TopPanel, { rec, t }),
 
-        h('div', { style: S.section },
-          h('div', { style: S.sectionTitle }, t('incidents')),
+        h('div', { style: S.panel },
+          h('div', { style: S.panelHeader }, h('div', { style: S.sectionTitle }, t('incidents'))),
           (data.push_log || []).length === 0
             ? h('div', { style: S.small }, t('noPush'))
             : h('table', { style: S.table },
@@ -1101,7 +1188,7 @@ window.__ModuleLoader__.load({
 
       const allMetrics = sortMetrics(data?.meta ? Object.keys(data.meta) : DEFAULT_CHART_METRICS)
 
-      return h('div', { style: S.section },
+      return h('div', { style: S.panel },
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
           h('div', { style: S.sectionTitle }, t('trend')),
           h('div', { style: { display: 'flex', gap: '4px', marginLeft: 'auto' } },

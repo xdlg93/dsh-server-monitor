@@ -188,13 +188,25 @@ export function attributeCpu(prevProcs, curProcs, elapsed, ncpu, cgroups) {
     const label = type === 'proc' ? p.comm : name
     let u = units.get(key)
     if (!u) {
-      u = { unit: key, type, name: label, cpu_cores: 0, proc_count: 0, pids: [] }
+      u = { unit: key, type, name: label, cpu_cores: 0, proc_count: 0, pids: [], members: [] }
       units.set(key, u)
     }
     u.cpu_cores += cores
     u.proc_count += 1
     if (u.pids.length < 12) u.pids.push(p.pid)
+    // 记下 (pid, ppid)，循环结束后据此挑出主进程
+    u.members.push([p.pid, p.ppid])
     procs.push({ pid: p.pid, comm: p.comm, cores: Math.round(cores * 1000) / 1000, unit: key })
+  }
+
+  // 主进程 = 组内唯一「父进程不在本组」的那个。
+  // 一个服务/容器本来就是一串父子进程，直接给用户一串 PID 没有意义：
+  // 他要 kill 的时候只能用最顶层那个，所以这里只留它，其余折叠成 +N。
+  for (const u of units.values()) {
+    const ids = new Set(u.members.map(([pid]) => pid))
+    const roots = u.members.filter(([, ppid]) => !ids.has(ppid)).map(([pid]) => pid)
+    u.main_pid = roots.length > 0 ? roots[0] : (u.members[0]?.[0] ?? null)
+    delete u.members
   }
 
   for (const u of units.values()) {
@@ -233,12 +245,14 @@ export async function attributeMemory(curProcs, cgroups, options = {}) {
         u = {
           unit: key, type, name,
           mem_bytes: m?.memory_used ?? null,
-          source: 'cgroup', proc_count: 0,
+          source: 'cgroup', proc_count: 0, pids: [], members: [],
         }
         containerCache.set(key, u)
         units.set(key, u)
       }
       u.proc_count += 1
+      if (u.pids.length < 12) u.pids.push(p.pid)
+      u.members.push([p.pid, p.ppid])
       continue
     }
 
@@ -248,7 +262,7 @@ export async function attributeMemory(curProcs, cgroups, options = {}) {
       u = {
         unit: key, type,
         name: type === 'proc' ? p.comm : name,
-        mem_bytes: 0, source: usePss ? 'pss' : 'rss', proc_count: 0,
+        mem_bytes: 0, source: usePss ? 'pss' : 'rss', proc_count: 0, pids: [], members: [],
       }
       units.set(key, u)
     }
@@ -261,6 +275,16 @@ export async function attributeMemory(curProcs, cgroups, options = {}) {
     if (bytes === null) bytes = p.rss_pages * pageSize
     u.mem_bytes += bytes
     u.proc_count += 1
+    if (u.pids.length < 12) u.pids.push(p.pid)
+    u.members.push([p.pid, p.ppid])
+  }
+
+  // 与 CPU 归因同样的口径：只留最顶层那个进程作为主进程
+  for (const u of units.values()) {
+    const ids = new Set(u.members.map(([pid]) => pid))
+    const roots = u.members.filter(([, ppid]) => !ids.has(ppid)).map(([pid]) => pid)
+    u.main_pid = roots.length > 0 ? roots[0] : (u.members[0]?.[0] ?? null)
+    delete u.members
   }
 
   const out = [...units.values()]
@@ -295,7 +319,14 @@ export function attributeGpu(gpuProcs, pmon, gpus, cgroups) {
     if (u.pids.length < 8) u.pids.push(r.pid)
   }
   return [...units.values()]
-    .map((u) => ({ ...u, gpu_indexes: [...u.gpu_indexes].sort(), gpu_mem_mb: Math.round(u.gpu_mem_mb * 10) / 10 }))
+    .map((u) => ({
+      ...u,
+      gpu_indexes: [...u.gpu_indexes].sort(),
+      gpu_mem_mb: Math.round(u.gpu_mem_mb * 10) / 10,
+      // GPU 进程列表里没有 ppid，用最小 PID 近似主进程：
+      // 父进程总是先于子进程创建，所以最小 PID 通常就是入口。
+      main_pid: u.pids.length > 0 ? Math.min(...u.pids) : null,
+    }))
     .sort((a, b) => b.gpu_mem_mb - a.gpu_mem_mb)
     .slice(0, 15)
 }
