@@ -650,9 +650,20 @@ export async function apply(ctx, config) {
           thresholds = next
           await writeFile(thresholdsPath, JSON.stringify(thresholds, null, 2), 'utf8')
           await updateBaseline((bs) => {
-            bs.status = 'applied'
-            bs.appliedAt = Date.now()
-            bs.appliedKeys = applied
+            // 方案 A：单项应用不改变状态，用户可以从推荐表继续应用其他项。
+            // 只有把全部推荐项都应用完，才把状态转为 applied。
+            const prev = Array.isArray(bs.appliedKeys) ? bs.appliedKeys : []
+            const merged = [...new Set([...prev, ...applied])]
+            bs.appliedKeys = merged
+            const total = Object.keys(b.result.recommendations).length
+            if (merged.length >= total) {
+              bs.status = 'applied'
+              bs.appliedAt = Date.now()
+            }
+            // 阈值变了，缓存的推荐结果里 changed / current 已过期，
+            // 清掉让下次查询按新阈值重算。
+            bs.result = null
+            bs.lastComputedAt = null
           })
           await A.appendLog(dataDir, `${new Date().toISOString()}  BASELINE-APPLY  ${applied.length} 项`)
           return json(res, 200, { applied, thresholds, baseline: await baselineView() })

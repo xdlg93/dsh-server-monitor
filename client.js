@@ -48,6 +48,7 @@ window.__ModuleLoader__.load({
       incidents: '告警事件',
       noIncidents: '暂无告警事件',
       thresholds: '阈值设置',
+      thresholdsAdaptive: '⚠️ 初始估算值（{note}）。这些不是实测值，基线采集满 24 小时后会给出基于实测的推荐。',
       thresholdsHint: '修改后下一轮采集（≤{sec} 秒）生效。',
       warn: '告警',
       crit: '严重',
@@ -69,16 +70,23 @@ window.__ModuleLoader__.load({
       diskNone: '没有可用的挂载点',
       diskDetail: '{n} 块盘 · {used} / {total} · 余 {free} · inode {inode}%',
       diskWorst: '最满 {mount} {pct}%',
-      baselineCollecting: '正在积累基线',
+      baselineCollecting: '基线采集中',
       baselineReady: '基线采集完成',
-      baselineHide: '收起',
-      baselineShow: '展开基线采集状态',
-      baselineCollapse: '收起',
-      baselineReview: '查看建议（{n} 项与当前不同）',
-      baselineApplyChanged: '应用 {n} 项变更',
-      baselineApplyAll: '全部应用（{n} 项）',
+      baselineAppliedTitle: '基线已应用',
+      baselineAppliedAt: '于 {when} 应用了 {n} 项',
+      baselineDismissed: '基线已忽略',
+      baselineRestart: '重新采集',
+      baselineRestarting: '正在重新采集…',
+      baselineChanged: '{n} 项与当前不同',
+      baselineProgress: '已采集 {done} / {total} 小时（{pct}%）',
+      baselineSamples: '样本 {n} / {expect}（覆盖率 {cov}%）',
+      baselineEta: '还需 {h} 小时，预计 {eta} 完成',
+      baselineApply: '应用推荐（{n} 项，其中 {changed} 项有变化）',
+      baselineApplyOne: '应用',
+      baselineRowApplied: '✓ 已应用',
+      baselineActionCol: '操作',
       baselineApplying: '应用中…',
-      baselineApplied: '已应用 {n} 项，下一轮采集生效',
+      baselineProgressApplied: '已应用 {applied}/{total} 项，{changed} 项与当前不同',
       baselineFailed: '应用失败：{msg}',
       baselineHint: '推荐值只做建议，不会自动应用。应用后可在下方「阈值设置」里继续手动微调。',
       policy: '告警策略',
@@ -131,6 +139,7 @@ window.__ModuleLoader__.load({
       incidents: 'Incidents',
       noIncidents: 'No incidents',
       thresholds: 'Thresholds',
+      thresholdsAdaptive: 'Initial estimate ({note}), not measured. A data-driven recommendation appears after 24 hours.',
       thresholdsHint: 'Changes apply on the next sample (within {sec} seconds).',
       warn: 'Warn',
       crit: 'Critical',
@@ -151,16 +160,23 @@ window.__ModuleLoader__.load({
       diskNone: 'No mounted filesystem',
       diskDetail: '{n} disks · {used} / {total} · {free} free · inode {inode}%',
       diskWorst: 'fullest {mount} {pct}%',
-      baselineCollecting: 'Building a baseline',
+      baselineCollecting: 'Collecting baseline',
       baselineReady: 'Baseline ready',
-      baselineHide: 'Collapse',
-      baselineShow: 'Show baseline status',
-      baselineCollapse: 'Collapse',
-      baselineReview: 'Review suggestions ({n} differ)',
-      baselineApplyChanged: 'Apply {n} changes',
-      baselineApplyAll: 'Apply all ({n})',
+      baselineAppliedTitle: 'Baseline applied',
+      baselineAppliedAt: '{n} thresholds applied at {when}',
+      baselineDismissed: 'Baseline dismissed',
+      baselineRestart: 'Recollect',
+      baselineRestarting: 'Restarting baseline…',
+      baselineChanged: '{n} differ from current',
+      baselineProgress: '{done} / {total} hours collected ({pct}%)',
+      baselineSamples: '{n} / {expect} samples ({cov}% coverage)',
+      baselineEta: '{h} hours left, ready around {eta}',
+      baselineApply: 'Apply recommendations ({n}, {changed} change)',
+      baselineApplyOne: 'Apply',
+      baselineRowApplied: '✓ applied',
+      baselineActionCol: 'Action',
       baselineApplying: 'Applying…',
-      baselineApplied: 'Applied {n}, effective on the next sample',
+      baselineProgressApplied: '{applied}/{total} applied, {changed} differ from current',
       baselineFailed: 'Apply failed: {msg}',
       baselineHint: 'Suggestions are advisory and never applied automatically. Fine-tune them below afterwards.',
       policy: 'Alert policy',
@@ -188,6 +204,33 @@ window.__ModuleLoader__.load({
       'gpu.util': 'GPU 利用率', 'gpu.mem_pct': 'GPU 显存', 'gpu.temp': 'GPU 温度',
       'gpu.power_pct': 'GPU 功耗', 'disk.used_pct': '磁盘使用率', 'disk.inode_pct': 'inode 使用率',
       'disk.io_util': '磁盘繁忙度', 'disk.io_await': '磁盘等待',
+    }
+
+    /**
+     * 指标展示顺序：两处共用，保证「阈值设置」与「基线推荐」的行序一致。
+     *
+     * 按语义分组而不是字母序：
+     *   主机资源（CPU/内存/Swap） → GPU → 磁盘 → 负载与故障信号
+     * 字母序会把 cpu.steal 排在 cpu.util 前面，读起来没有逻辑。
+     */
+    const METRIC_ORDER = [
+      'cpu.util', 'mem.used_pct', 'swap.used_pct',
+      'gpu.util', 'gpu.mem_pct', 'gpu.temp', 'gpu.power_pct',
+      'disk.used_pct', 'disk.inode_pct', 'disk.io_util', 'disk.io_await',
+      'load.per_core', 'cpu.iowait', 'cpu.steal', 'mem.psi_some', 'io.psi_some',
+      'net.retrans_pct',
+    ]
+
+    /** 按 METRIC_ORDER 排序，未列出的按字母序接在最后。 */
+    function sortByMetricOrder(keys) {
+      const rank = (k) => {
+        const i = METRIC_ORDER.indexOf(k)
+        return i === -1 ? METRIC_ORDER.length : i
+      }
+      return [...keys].sort((a, b) => {
+        const d = rank(a) - rank(b)
+        return d !== 0 ? d : a.localeCompare(b)
+      })
     }
 
     const S = {
@@ -538,96 +581,162 @@ window.__ModuleLoader__.load({
      */
     function BaselineBanner({ t, onApplied }) {
       const [data, setData] = React.useState(null)
-      const [open, setOpen] = React.useState(false)
       const [status, setStatus] = React.useState('')
-      const [dismissed, setDismissed] = React.useState(false)
+      const [busy, setBusy] = React.useState(false)
+      // 本次会话里已经应用过的指标，用于把行标成「✓ 已应用」。
+      // 从后端 appliedKeys 初始化，重新采集后由后端清空。
+      const [appliedKeys, setAppliedKeys] = React.useState(new Set())
 
-      React.useEffect(() => {
-        let alive = true
-        fetch(API + '/baseline', { credentials: 'same-origin' })
-          .then((r) => r.json())
-          .then((d) => { if (alive) setData(d) })
-          .catch(() => {})
-        return () => { alive = false }
+      const load = React.useCallback(async () => {
+        try {
+          const r = await fetch(API + '/baseline', { credentials: 'same-origin' })
+          const d = await r.json()
+          setData(d)
+          if (Array.isArray(d?.appliedKeys)) setAppliedKeys(new Set(d.appliedKeys))
+        } catch {
+          // 读不到保持原样
+        }
       }, [])
 
-      if (!data) return null
+      React.useEffect(() => { load() }, [load])
 
-      // 隐藏只是收起，不销毁——否则基线还没满时用户点一次就再也看不到进度，
-      // 只能刷新页面才能恢复。收起后保留一行可点开的入口。
-      if (dismissed) {
-        return h('div', {
-          style: { ...S.small, cursor: 'pointer', opacity: 0.6, display: 'flex', gap: '6px', alignItems: 'center' },
-          onClick: () => setDismissed(false),
-        }, h('span', null, '📊'), t('baselineShow'))
-      }
-
-      const recs = Object.entries(data.recommendations || {})
-      const changed = recs.filter(([, v]) => v.changed)
-
-      const apply = async (keys) => {
-        setStatus(t('baselineApplying'))
+      const call = async (path, body) => {
+        setBusy(true)
         try {
-          const res = await fetch(API + '/baseline/apply', {
+          const r = await fetch(API + path, {
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ keys }),
+            body: JSON.stringify(body || {}),
           })
-          const d = await res.json()
-          if (!res.ok) throw new Error(d?.error || ('HTTP ' + res.status))
-          setStatus(t('baselineApplied', { n: d.applied.length }))
+          const d = await r.json()
+          if (!r.ok) throw new Error(d?.error || ('HTTP ' + r.status))
+          await load()
           onApplied && onApplied()
+          return d
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      if (!data) return null
+
+      // 接口返回 { startAt, status, result, appliedAt, appliedKeys }。
+      // result 里是 computeBaseline 的统计与推荐。
+      const state = data.status || 'collecting'
+      const res = data.result || {}
+      // 与「阈值设置」共用同一顺序，两处行序一致
+      const recMap = res.recommendations || {}
+      const recs = sortByMetricOrder(Object.keys(recMap)).map((k) => [k, recMap[k]])
+      const changed = recs.filter(([, v]) => v.changed)
+
+      const apply = async (keys) => {
+        setStatus('')
+        try {
+          const d = await call('/baseline/apply', { keys })
+          // 只更新累积集合，不弹一次性提示——标题会实时显示 N/总数，
+          // 行内标记也一起变绿，两者同源就不会对不上。
+          setAppliedKeys((prev) => new Set([...prev, ...(d.applied || [])]))
+        } catch (e) {
+          // 失败必须说清楚，这是异常状态，不能静默
+          setStatus(t('baselineFailed', { msg: String(e?.message ?? e) }))
+        }
+      }
+
+      const restart = async () => {
+        setStatus(t('baselineRestarting'))
+        try {
+          await call('/baseline/restart')
+          setStatus('')
         } catch (e) {
           setStatus(t('baselineFailed', { msg: String(e?.message ?? e) }))
         }
       }
 
-      // 未就绪：只显示进度条
-      if (!data.ready) {
-        return h('div', { style: S.notice },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
-            h('span', null, '📊'),
-            h('strong', null, t('baselineCollecting')),
-            h('span', { style: { opacity: 0.75 } }, data.reason),
-            h('button', {
-              style: { ...S.btn, marginLeft: 'auto', padding: '2px 8px' },
-              onClick: () => setDismissed(true),
-            }, t('baselineHide')),
-          ),
+      const restartBtn = h('button', {
+        style: { ...S.btn, padding: '3px 10px' },
+        disabled: busy,
+        onClick: restart,
+      }, t('baselineRestart'))
+
+      // dismissed：只留一行入口，点一下重新开始采集
+      if (state === 'dismissed') {
+        return h('div', {
+          style: { ...S.small, cursor: 'pointer', opacity: 0.6, display: 'flex', gap: '6px', alignItems: 'center' },
+          onClick: restart,
+        }, t('baselineDismissed'), h('span', { style: { textDecoration: 'underline' } }, t('baselineRestart')))
+      }
+
+      // applied：已应用摘要
+      if (state === 'applied') {
+        const when = data.appliedAt
+          ? new Date(data.appliedAt).toLocaleString('zh-CN', {
+            month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+          })
+          : '—'
+        return h(CollapsiblePanel, {
+          id: 'baseline',
+          title: t('baselineAppliedTitle'),
+          t,
+          extra: t('baselineAppliedAt', { when, n: appliedKeys.size || (data.appliedKeys || []).length }),
+        },
+          h('div', { style: { display: 'flex', gap: '8px' } }, restartBtn),
+          status ? h('div', { style: S.small }, status) : null,
         )
       }
 
-      // 已就绪
-      return h('div', {
-        style: {
-          border: '1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.25))',
-          borderRadius: '10px', padding: '12px 14px',
-          background: 'var(--dsw-alias-bg-elevated, transparent)',
-          display: 'flex', flexDirection: 'column', gap: '8px',
+      // collecting：进度条 + 剩余时间
+      if (state === 'collecting' || !res.ready) {
+        const pct = res.progress_pct ?? 0
+        const spanH = res.span_hours ?? 0
+        const needH = res.min_hours ?? 24
+        const remainH = Math.max(0, needH - spanH)
+        const endAt = res.end_at ? new Date(res.end_at) : null
+        const eta = endAt
+          ? endAt.toLocaleString('zh-CN', {
+            month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+          })
+          : '—'
+        return h(CollapsiblePanel, {
+          id: 'baseline',
+          title: t('baselineCollecting'),
+          t,
         },
+          h('div', { style: S.small }, t('baselineProgress', {
+            done: spanH.toFixed(1), total: needH, pct,
+          })),
+          h('div', { style: { ...S.bar, marginTop: 0, height: '6px' } },
+            h('div', { style: S.barFill(pct) })),
+          h('div', { style: S.small }, t('baselineSamples', {
+            n: res.samples ?? 0, expect: res.expected_samples ?? 0, cov: res.coverage_pct ?? 0,
+          })),
+          remainH > 0 ? h('div', { style: S.small }, t('baselineEta', { h: remainH.toFixed(1), eta })) : null,
+          res.reason && remainH <= 0 ? h('div', { style: S.notice }, res.reason) : null,
+          status ? h('div', { style: S.small }, status) : null,
+        )
+      }
+
+      // ready：推荐对比表
+      return h(CollapsiblePanel, {
+        id: 'baseline',
+        title: t('baselineReady'),
+        t,
+        // 标题显示累积进度：与行内绿色标记同源（都读 appliedKeys），
+        // 刷新后从后端恢复，不会出现「提示说 1 项、实际绿了 2 项」的歧义。
+        extra: t('baselineProgressApplied', {
+          applied: appliedKeys.size,
+          total: recs.length,
+          changed: changed.length,
+        }),
       },
-      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-        h('span', null, '📊'),
-        h('strong', null, t('baselineReady')),
-        h('span', { style: { opacity: 0.7, fontSize: '12px' } }, data.reason),
-        h('button', {
-          style: { ...S.btn, marginLeft: 'auto', padding: '3px 10px' },
-          onClick: () => setOpen((x) => !x),
-        }, open ? t('baselineCollapse') : t('baselineReview', { n: changed.length })),
-        h('button', {
-          style: { ...S.btn, padding: '3px 8px', opacity: 0.6 },
-          onClick: () => setDismissed(true),
-        }, t('baselineHide')),
-      ),
-      open ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-        h('table', { style: S.table },
+        h('div', { style: S.tableWrap }, h('table', { style: S.table },
           h('thead', null, h('tr', null,
             h('th', { style: S.th }, '指标'),
             h('th', { style: S.th }, '基线 P95'),
             h('th', { style: S.th }, '基线峰值'),
             h('th', { style: S.th }, '当前 warn/crit'),
             h('th', { style: S.th }, '建议 warn/crit'),
+            h('th', { style: { ...S.th, textAlign: 'right', width: '72px' } }, t('baselineActionCol')),
           )),
           h('tbody', null, recs.map(([k, v]) => h('tr', { key: k },
             h('td', { style: S.td },
@@ -641,21 +750,29 @@ window.__ModuleLoader__.load({
             h('td', { style: { ...S.td, opacity: 0.55 } },
               (v.current.warn ?? '—') + ' / ' + (v.current.crit ?? '—')),
             h('td', { style: { ...S.td, fontWeight: 600 } }, v.warn + ' / ' + v.crit),
+            h('td', { style: { ...S.td, textAlign: 'right' } },
+              // 单项应用：只写这一项的阈值，不改变基线状态，
+              // 用户可以逐项确认，像审阅清单一样。
+              appliedKeys.has(k)
+                ? h('span', { style: { fontSize: '11px', color: '#10b981' } }, t('baselineRowApplied'))
+                : h('button', {
+                  style: { ...S.btn, padding: '1px 8px', fontSize: '11px' },
+                  disabled: busy,
+                  onClick: () => apply([k]),
+                }, t('baselineApplyOne'))),
           ))),
-        ),
+        )),
         h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
-          h('button', {
-            style: S.btn,
-            onClick: () => apply(changed.map(([k]) => k)),
-          }, t('baselineApplyChanged', { n: changed.length })),
-          h('button', {
-            style: { ...S.btn, opacity: 0.7 },
-            onClick: () => apply(recs.map(([k]) => k)),
-          }, t('baselineApplyAll', { n: recs.length })),
+          // 只保留一个应用按钮。原先的「应用 N 项变更」与「全部应用」在
+          // 所有指标都有变化时完全等价；有指标没变化时，应用它的推荐值
+          // 也只是写回原值，等于没操作——两个按钮没有实际区别。
+          // 表格里用 ● 标出会变化的项，用户仍能看出影响范围。
+          h('button', { style: S.btn, disabled: busy, onClick: () => apply(recs.map(([k]) => k)) },
+            t('baselineApply', { n: recs.length, changed: changed.length })),
+          restartBtn,
           status ? h('span', { style: S.small }, status) : null,
         ),
         h('div', { style: S.small }, t('baselineHint')),
-      ) : null,
       )
     }
 
@@ -749,8 +866,8 @@ window.__ModuleLoader__.load({
             h('th', { style: S.th }, t('warn')),
             h('th', { style: S.th }, t('crit')),
           )),
-          h('tbody', null, Object.keys(draft).sort().map((k) => h('tr', { key: k },
-            h('td', { style: S.td }, METRIC_LABELS[k] || k, h('div', { style: S.mono }, k)),
+          h('tbody', null, sortByMetricOrder(Object.keys(draft)).map((k) => h('tr', { key: k },
+            h('td', { style: S.td }, METRIC_LABELS[k] || k),
             h('td', { style: S.td }, h('input', {
               style: S.input, type: 'number', step: 'any',
               value: draft[k]?.warn ?? '',
