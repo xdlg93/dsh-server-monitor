@@ -11,7 +11,10 @@ on:
   push:
     tags:
       - 'v*'
+    # 仓库默认分支是 master；早期写成 main，导致「改 notes 刷新 Release」
+    # 这条触发路径从未生效。两个都留着，避免以后改分支名时又踩一次。
     branches:
+      - master
       - main
     paths:
       - 'docs/releases/**'
