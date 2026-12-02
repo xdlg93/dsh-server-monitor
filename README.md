@@ -199,6 +199,16 @@ Override in `cordis.patch.yml` if you need to:
 node --test test/*.test.js
 ```
 
+## Releasing
+
+Publishing touches five things: the commit, the tag, the GitHub release, the market index in
+`docs/index.json`, and the Pages site that serves it. The order matters — a tag pushed in the
+same commit that first adds `.github/workflows/release.yml` does not trigger the workflow, which
+is how `v0.0.1`'s release went missing.
+
+The full sequence, the two ordering constraints, and a troubleshooting table live in
+[docs/RELEASING.md](docs/RELEASING.md).
+
 ## License
 
 MIT
