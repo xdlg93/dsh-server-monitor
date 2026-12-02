@@ -55,6 +55,20 @@
       },
       "versions": [
         {
+          "version": "0.0.6",
+          "publishTimestamp": 1796219655,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xdlg93/dsh-server-monitor",
+            "commit": "a0bacd984148459a05612377832452ef989b66a5"
+          },
+          "engines": {
+            "dsh": "^0.2.3-alpha.2"
+          },
+          "tgz": "https://xdlg93.github.io/dsh-server-monitor/pkg/dsh-server-monitor-0.0.6.tgz",
+          "tgzSha256": "8219ddebef076ac7b97969fb69cc92e2ee546f33d89c103d388a4f9544b1dc0a"
+        },
+        {
           "version": "0.0.5",
           "publishTimestamp": 1796217370,
           "source": {
