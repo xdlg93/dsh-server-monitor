@@ -25,3 +25,5 @@
           incidentsRetentionDays: 90
           logMaxBytes: 10485760
           logKeep: 5
+        # 基线期长度（小时）。默认 24；本地验证 UI 时可临时调小。
+        baselineMinHours: 24

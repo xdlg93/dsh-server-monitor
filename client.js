@@ -62,6 +62,28 @@ window.__ModuleLoader__.load({
       diskNone: '没有可用的挂载点',
       diskDetail: '{n} 块盘 · {used} / {total} · 余 {free} · inode {inode}%',
       diskWorst: '最满 {mount} {pct}%',
+      baselineCollecting: '正在积累基线',
+      baselineReady: '基线采集完成',
+      baselineHide: '隐藏',
+      baselineCollapse: '收起',
+      baselineReview: '查看建议（{n} 项与当前不同）',
+      baselineApplyChanged: '应用 {n} 项变更',
+      baselineApplyAll: '全部应用（{n} 项）',
+      baselineApplying: '应用中…',
+      baselineApplied: '已应用 {n} 项，下一轮采集生效',
+      baselineFailed: '应用失败：{msg}',
+      baselineHint: '推荐值只做建议，不会自动应用。应用后可在下方「阈值设置」里继续手动微调。',
+      policy: '告警策略',
+      policyHint: '控制什么时候推送、推多少。保存后下一轮采集生效。',
+      policyDailyLimit: '每日推送上限',
+      policyDailyLimitHint: '0 = 不限制；超限的事件仍记录但不推送',
+      policyCooldown: '冷却时间（分钟）',
+      policyCooldownHint: '同一指标多久内不重复推送',
+      policyForSamples: '连续超阈值次数',
+      policyForSamplesHint: '× 采集间隔（默认 60s）',
+      policyHysteresis: '回滞带（%）',
+      policyHysteresisHint: '降到 阈值-该值 以下才算恢复',
+      policyRecovery: '发送恢复通知',
       trend: '历史趋势',
       trendError: '趋势数据读取失败：{msg}',
       trendMeta: '{n} 个采样点，聚合为 {buckets} 个点（每点 {bucket} 分钟）',
@@ -114,6 +136,28 @@ window.__ModuleLoader__.load({
       diskNone: 'No mounted filesystem',
       diskDetail: '{n} disks · {used} / {total} · {free} free · inode {inode}%',
       diskWorst: 'fullest {mount} {pct}%',
+      baselineCollecting: 'Building a baseline',
+      baselineReady: 'Baseline ready',
+      baselineHide: 'Hide',
+      baselineCollapse: 'Collapse',
+      baselineReview: 'Review suggestions ({n} differ)',
+      baselineApplyChanged: 'Apply {n} changes',
+      baselineApplyAll: 'Apply all ({n})',
+      baselineApplying: 'Applying…',
+      baselineApplied: 'Applied {n}, effective on the next sample',
+      baselineFailed: 'Apply failed: {msg}',
+      baselineHint: 'Suggestions are advisory and never applied automatically. Fine-tune them below afterwards.',
+      policy: 'Alert policy',
+      policyHint: 'Controls when and how often alerts are pushed. Effective on the next sample.',
+      policyDailyLimit: 'Daily push limit',
+      policyDailyLimitHint: '0 = unlimited; over-limit events are still recorded',
+      policyCooldown: 'Cooldown (minutes)',
+      policyCooldownHint: 'Do not push the same metric again within this window',
+      policyForSamples: 'Consecutive breaches',
+      policyForSamplesHint: '× sampling interval (60 s by default)',
+      policyHysteresis: 'Hysteresis (%)',
+      policyHysteresisHint: 'Recovery needs to drop below threshold minus this',
+      policyRecovery: 'Send recovery notices',
       trend: 'History',
       trendError: 'Could not load history: {msg}',
       trendMeta: '{n} samples aggregated into {buckets} points ({bucket} min each)',
@@ -331,6 +375,194 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // ------------------------------------------------------------------
+    // P0 基线：展示推荐阈值，用户确认后才应用
+    // ------------------------------------------------------------------
+
+    /**
+     * 基线提示条。
+     *
+     * 基线未满 24 小时时只显示进度；满了才显示推荐值与应用按钮。
+     * 绝不自动应用——用户不知道阈值什么时候变的，出问题时对不上号。
+     */
+    function BaselineBanner({ t, onApplied }) {
+      const [data, setData] = React.useState(null)
+      const [open, setOpen] = React.useState(false)
+      const [status, setStatus] = React.useState('')
+      const [dismissed, setDismissed] = React.useState(false)
+
+      React.useEffect(() => {
+        let alive = true
+        fetch(API + '/baseline', { credentials: 'same-origin' })
+          .then((r) => r.json())
+          .then((d) => { if (alive) setData(d) })
+          .catch(() => {})
+        return () => { alive = false }
+      }, [])
+
+      if (!data || dismissed) return null
+
+      const recs = Object.entries(data.recommendations || {})
+      const changed = recs.filter(([, v]) => v.changed)
+
+      const apply = async (keys) => {
+        setStatus(t('baselineApplying'))
+        try {
+          const res = await fetch(API + '/baseline/apply', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ keys }),
+          })
+          const d = await res.json()
+          if (!res.ok) throw new Error(d?.error || ('HTTP ' + res.status))
+          setStatus(t('baselineApplied', { n: d.applied.length }))
+          onApplied && onApplied()
+        } catch (e) {
+          setStatus(t('baselineFailed', { msg: String(e?.message ?? e) }))
+        }
+      }
+
+      // 未就绪：只显示进度条
+      if (!data.ready) {
+        return h('div', { style: S.notice },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+            h('span', null, '📊'),
+            h('strong', null, t('baselineCollecting')),
+            h('span', { style: { opacity: 0.75 } }, data.reason),
+            h('button', {
+              style: { ...S.btn, marginLeft: 'auto', padding: '2px 8px' },
+              onClick: () => setDismissed(true),
+            }, t('baselineHide')),
+          ),
+        )
+      }
+
+      // 已就绪
+      return h('div', {
+        style: {
+          border: '1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.25))',
+          borderRadius: '10px', padding: '12px 14px',
+          background: 'var(--dsw-alias-bg-elevated, transparent)',
+          display: 'flex', flexDirection: 'column', gap: '8px',
+        },
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+        h('span', null, '📊'),
+        h('strong', null, t('baselineReady')),
+        h('span', { style: { opacity: 0.7, fontSize: '12px' } }, data.reason),
+        h('button', {
+          style: { ...S.btn, marginLeft: 'auto', padding: '3px 10px' },
+          onClick: () => setOpen((x) => !x),
+        }, open ? t('baselineCollapse') : t('baselineReview', { n: changed.length })),
+        h('button', {
+          style: { ...S.btn, padding: '3px 8px', opacity: 0.6 },
+          onClick: () => setDismissed(true),
+        }, t('baselineHide')),
+      ),
+      open ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+        h('table', { style: S.table },
+          h('thead', null, h('tr', null,
+            h('th', { style: S.th }, '指标'),
+            h('th', { style: S.th }, '基线 P95'),
+            h('th', { style: S.th }, '基线峰值'),
+            h('th', { style: S.th }, '当前 warn/crit'),
+            h('th', { style: S.th }, '建议 warn/crit'),
+          )),
+          h('tbody', null, recs.map(([k, v]) => h('tr', { key: k },
+            h('td', { style: S.td },
+              v.label,
+              v.changed ? h('span', {
+                style: { marginLeft: '6px', fontSize: '10px', color: '#c07f18' },
+              }, '●') : null,
+            ),
+            h('td', { style: S.td }, v.stats.p95 === null ? '—' : v.stats.p95 + (v.unit || '')),
+            h('td', { style: S.td }, v.stats.max === null ? '—' : v.stats.max + (v.unit || '')),
+            h('td', { style: { ...S.td, opacity: 0.55 } },
+              (v.current.warn ?? '—') + ' / ' + (v.current.crit ?? '—')),
+            h('td', { style: { ...S.td, fontWeight: 600 } }, v.warn + ' / ' + v.crit),
+          ))),
+        ),
+        h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
+          h('button', {
+            style: S.btn,
+            onClick: () => apply(changed.map(([k]) => k)),
+          }, t('baselineApplyChanged', { n: changed.length })),
+          h('button', {
+            style: { ...S.btn, opacity: 0.7 },
+            onClick: () => apply(recs.map(([k]) => k)),
+          }, t('baselineApplyAll', { n: recs.length })),
+          status ? h('span', { style: S.small }, status) : null,
+        ),
+        h('div', { style: S.small }, t('baselineHint')),
+      ) : null,
+      )
+    }
+
+    // ------------------------------------------------------------------
+    // 告警策略编辑
+    // ------------------------------------------------------------------
+
+    function PolicyEditor({ policy, onSave, t }) {
+      const [draft, setDraft] = React.useState(policy || {})
+      const [status, setStatus] = React.useState('')
+      React.useEffect(() => { setDraft(policy || {}) }, [policy])
+
+      const set = (k, v) => { setDraft((d) => ({ ...d, [k]: v })); setStatus('') }
+
+      const field = (key, label, hint, opts = {}) => h('div', {
+        style: { display: 'flex', flexDirection: 'column', gap: '3px' },
+      },
+      h('label', { style: { fontSize: '12px', opacity: 0.7 } }, label),
+      h('input', {
+        type: 'number',
+        min: opts.min ?? 0,
+        max: opts.max ?? 10000,
+        step: opts.step ?? 1,
+        style: { ...S.input, width: '96px' },
+        value: draft[key] ?? '',
+        onChange: (e) => set(key, e.target.value === '' ? '' : Number(e.target.value)),
+      }),
+      hint ? h('span', { style: { fontSize: '11px', opacity: 0.5 } }, hint) : null,
+      )
+
+      return h('div', { style: S.section },
+        h('div', { style: S.sectionTitle }, t('policy')),
+        h('div', { style: S.small }, t('policyHint')),
+        h('div', { style: { display: 'flex', gap: '18px', flexWrap: 'wrap', alignItems: 'flex-start' } },
+          field('dailyLimit', t('policyDailyLimit'), t('policyDailyLimitHint'), { min: 0, max: 1000 }),
+          field('cooldownMinutes', t('policyCooldown'), t('policyCooldownHint'), { min: 0, max: 10080 }),
+          field('forSamples', t('policyForSamples'), t('policyForSamplesHint'), { min: 1, max: 1440 }),
+          field('hysteresisPct', t('policyHysteresis'), t('policyHysteresisHint'), { min: 0, max: 50 }),
+          h('label', {
+            style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', marginTop: '20px' },
+          },
+          h('input', {
+            type: 'checkbox',
+            checked: Boolean(draft.notifyRecovery),
+            onChange: (e) => set('notifyRecovery', e.target.checked),
+          }),
+          t('policyRecovery'),
+          ),
+        ),
+        h('div', { style: { display: 'flex', gap: '10px', alignItems: 'center' } },
+          h('button', {
+            style: S.btn,
+            onClick: async () => {
+              setStatus(t('saving'))
+              try {
+                await onSave(draft)
+                setStatus(t('saved'))
+              } catch (e) {
+                setStatus(t('saveFailed', { reason: String(e?.message ?? e) }))
+              }
+            },
+          }, t('save')),
+          status ? h('span', { style: S.small }, status) : null,
+        ),
+      )
+    }
+
     function ThresholdEditor({ thresholds, onSave, t, intervalSec }) {
       const [draft, setDraft] = React.useState({})
       const [status, setStatus] = React.useState('')
@@ -414,6 +646,18 @@ window.__ModuleLoader__.load({
         return () => { alive = false }
       }, [tick])
 
+      const savePolicy = async (policy) => {
+        const r = await fetch(API + '/config', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ policy }),
+        })
+        const d = await r.json()
+        if (!r.ok) throw new Error(d?.error || ('HTTP ' + r.status))
+        setTick((x) => x + 1)
+      }
+
       const saveThresholds = async (thresholds) => {
         const r = await fetch(`${API}/thresholds`, {
           method: 'POST',
@@ -473,6 +717,7 @@ window.__ModuleLoader__.load({
         ),
         stale ? h('div', { style: S.notice }, t('stale', { min: fmt(ageMin, 0) })) : null,
         data.error ? h('div', { style: S.notice }, t('error', { msg: data.error })) : null,
+
 
         h('div', { style: S.row },
           h(Card, {
@@ -537,6 +782,12 @@ window.__ModuleLoader__.load({
             ),
         ),
 
+        h(PolicyEditor, {
+          policy: data.alert?.policy || {},
+          onSave: savePolicy,
+          t,
+        }),
+
         h(TargetPicker, {
           targets: targets.targets || [],
           available: Boolean(targets.available),
@@ -544,6 +795,8 @@ window.__ModuleLoader__.load({
           onSave: saveTarget,
           t,
         }),
+
+        h(BaselineBanner, { t, onApplied: () => setTick((x) => x + 1) }),
 
         h(ThresholdEditor, {
           thresholds: data.thresholds,

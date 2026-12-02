@@ -18,6 +18,7 @@ import z from '@deepseek-ai/schemastery'
 import { Sampler } from './src/sampler.js'
 import { probeCapabilities } from './src/collector.js'
 import { buildTrend } from './src/trend.js'
+import { computeBaseline, RULES as BASELINE_RULES } from './src/baseline.js'
 import * as A from './src/alert.js'
 
 export const name = 'dsh-server-monitor'
@@ -49,6 +50,8 @@ export const Config = z.object({
     logMaxBytes: z.number().default(10 * 1024 * 1024),
     logKeep: z.number().default(5),
   }),
+  // 基线期长度（小时）。默认 24；本地验证 UI 时可临时调小。
+  baselineMinHours: z.number().default(24),
 })
 
 const ROUTE_PREFIX = '/api/dsh-server-monitor'
@@ -77,21 +80,6 @@ function live(config, key, fallback) {
   return raw === undefined || raw === null || raw === '' ? fallback : raw
 }
 
-/** 把配置整理成告警引擎认识的形状。 */
-function alertConfigOf(config) {
-  return {
-    alert: {
-      enabled: live(config, 'alert', {})?.enabled ?? true,
-      for_samples: live(config, 'alert', {})?.forSamples ?? 5,
-      hysteresis_pct: live(config, 'alert', {})?.hysteresisPct ?? 5,
-      cooldown_minutes: live(config, 'alert', {})?.cooldownMinutes ?? 120,
-      daily_limit: live(config, 'alert', {})?.dailyLimit ?? 0,
-      notify_recovery: live(config, 'alert', {})?.notifyRecovery ?? false,
-    },
-    thresholds: undefined,  // 用引擎默认值
-  }
-}
-
 export async function apply(ctx, config) {
   // ------------------------------------------------------------------
   // 路径与配置初始化
@@ -100,6 +88,7 @@ export async function apply(ctx, config) {
   const dataDir = live(config, 'dataDir', '') || join(dshHome, 'dsh-server-monitor')
   const hostName = live(config, 'host', '') || hostname()
   const intervalSec = Math.max(10, Number(live(config, 'intervalSeconds', 60)))
+  const baselineMinHours = Math.max(1, Number(live(config, 'baselineMinHours', 24)))
   const windowSec = Math.max(0.2, Number(live(config, 'sampleWindowSeconds', 1)))
 
   await mkdir(join(dataDir, 'metrics'), { recursive: true })
@@ -125,6 +114,21 @@ export async function apply(ctx, config) {
   async function saveSettings(next) {
     settings = { ...settings, ...next }
     await writeFile(settingsPath, JSON.stringify(settings, null, 2), 'utf8')
+  }
+
+  /** 当前生效的告警策略：settings.json 优先，其次 cordis.patch.yml，最后默认值。 */
+  function alertPolicy() {
+    const cfg = live(config, 'alert', {}) || {}
+    const p = settings.policy || {}
+    const pick = (k, d) => (p[k] !== undefined ? p[k] : (cfg[k] !== undefined ? cfg[k] : d))
+    return {
+      enabled: pick('enabled', true),
+      forSamples: pick('forSamples', 5),
+      hysteresisPct: pick('hysteresisPct', 5),
+      cooldownMinutes: pick('cooldownMinutes', 120),
+      dailyLimit: pick('dailyLimit', 0),
+      notifyRecovery: pick('notifyRecovery', false),
+    }
   }
 
   // ------------------------------------------------------------------
@@ -222,8 +226,19 @@ export async function apply(ctx, config) {
 
       await writeMetrics(rec)
 
-      const cfg = alertConfigOf(config)
-      cfg.thresholds = thresholds
+      // 策略来自 settings.json（看板可改）优先，其次 cordis.patch.yml
+      const policy = alertPolicy()
+      const cfg = {
+        alert: {
+          enabled: policy.enabled,
+          for_samples: policy.forSamples,
+          hysteresis_pct: policy.hysteresisPct,
+          cooldown_minutes: policy.cooldownMinutes,
+          daily_limit: policy.dailyLimit,
+          notify_recovery: policy.notifyRecovery,
+        },
+        thresholds,
+      }
       const { firing, recovered } = A.evaluate(rec, cfg, state)
 
       for (const r of recovered) {
@@ -331,6 +346,8 @@ export async function apply(ctx, config) {
             botId: settings.botId || (live(config, 'alert', {}) || {}).botId || '',
             targetId: settings.targetId || (live(config, 'alert', {}) || {}).targetId || '',
             enabled: (live(config, 'alert', {}) || {}).enabled !== false,
+            // 告警策略：看板可编辑，存进 settings.json 覆盖 cordis.patch.yml
+            policy: alertPolicy(),
           },
           push_log: (state.push_log || []).slice(-20),
         })
@@ -397,6 +414,68 @@ export async function apply(ctx, config) {
       },
     },
     {
+      path: `${ROUTE_PREFIX}/baseline`,
+      async handler(req, res) {
+        if (!isLoopback(req)) return json(res, 403, { error: 'loopback-only' })
+        try {
+          const b = await computeBaseline({
+            dataDir,
+            currentThresholds: thresholds,
+            minHours: baselineMinHours,
+          })
+          return json(res, 200, b)
+        } catch (e) {
+          return json(res, 500, { error: String(e?.message || e) })
+        }
+      },
+    },
+    {
+      path: `${ROUTE_PREFIX}/baseline/apply`,
+      async handler(req, res) {
+        if (!isLoopback(req)) return json(res, 403, { error: 'loopback-only' })
+        if (req.method !== 'POST') return json(res, 405, { error: 'method-not-allowed' })
+        let payload = {}
+        try {
+          const chunks = []
+          for await (const c of req) chunks.push(c)
+          const text = Buffer.concat(chunks).toString('utf8')
+          if (text.trim()) payload = JSON.parse(text)
+        } catch {
+          return json(res, 400, { error: 'invalid-json' })
+        }
+        try {
+          const b = await computeBaseline({
+            dataDir,
+            currentThresholds: thresholds,
+            minHours: baselineMinHours,
+          })
+          if (!b.ready) {
+            return json(res, 409, { error: b.reason, ready: false })
+          }
+          // 允许只应用用户勾选的部分
+          const only = Array.isArray(payload?.keys) && payload.keys.length
+            ? new Set(payload.keys)
+            : null
+          const next = { ...thresholds }
+          const applied = []
+          for (const [key, rec] of Object.entries(b.recommendations)) {
+            if (only && !only.has(key)) continue
+            next[key] = { warn: rec.warn, crit: rec.crit }
+            applied.push(key)
+          }
+          if (applied.length === 0) {
+            return json(res, 400, { error: '没有可应用的推荐项' })
+          }
+          thresholds = next
+          await writeFile(thresholdsPath, JSON.stringify(thresholds, null, 2), 'utf8')
+          await A.appendLog(dataDir, `${new Date().toISOString()}  BASELINE-APPLY  ${applied.length} 项`)
+          return json(res, 200, { applied, thresholds })
+        } catch (e) {
+          return json(res, 500, { error: String(e?.message || e) })
+        }
+      },
+    },
+    {
       path: `${ROUTE_PREFIX}/targets`,
       async handler(req, res) {
         if (!isLoopback(req)) return json(res, 403, { error: 'loopback-only' })
@@ -457,13 +536,38 @@ export async function apply(ctx, config) {
         } catch {
           return json(res, 400, { error: 'invalid-json' })
         }
-        const botId = typeof payload?.botId === 'string' ? payload.botId.trim() : ''
-        const targetId = typeof payload?.targetId === 'string' ? payload.targetId.trim() : ''
-        if (!botId || !targetId) {
-          return json(res, 400, { error: 'botId 和 targetId 都必须填写' })
+        // 推送目标
+        if (payload?.botId !== undefined || payload?.targetId !== undefined) {
+          const botId = typeof payload?.botId === 'string' ? payload.botId.trim() : ''
+          const targetId = typeof payload?.targetId === 'string' ? payload.targetId.trim() : ''
+          if (!botId || !targetId) {
+            return json(res, 400, { error: 'botId 和 targetId 都必须填写' })
+          }
+          await saveSettings({ botId, targetId })
+          return json(res, 200, { saved: { botId, targetId }, policy: alertPolicy() })
         }
-        await saveSettings({ botId, targetId })
-        return json(res, 200, { saved: { botId, targetId } })
+
+        // 告警策略
+        const raw = payload?.policy
+        if (!raw || typeof raw !== 'object') {
+          return json(res, 400, { error: '需要 botId/targetId 或 policy' })
+        }
+        const num = (v, lo, hi, d) => {
+          const n = Number(v)
+          if (!Number.isFinite(n)) return d
+          return Math.min(hi, Math.max(lo, Math.round(n * 100) / 100))
+        }
+        const policy = {
+          enabled: raw.enabled === undefined ? alertPolicy().enabled : Boolean(raw.enabled),
+          forSamples: num(raw.forSamples, 1, 1440, 5),
+          hysteresisPct: num(raw.hysteresisPct, 0, 50, 5),
+          cooldownMinutes: num(raw.cooldownMinutes, 0, 10080, 120),
+          dailyLimit: num(raw.dailyLimit, 0, 1000, 0),
+          notifyRecovery: Boolean(raw.notifyRecovery),
+        }
+        await saveSettings({ policy })
+        await A.appendLog(dataDir, `${new Date().toISOString()}  POLICY-UPDATE  ${JSON.stringify(policy)}`)
+        return json(res, 200, { saved: { policy }, policy: alertPolicy() })
       },
     },
   ]
