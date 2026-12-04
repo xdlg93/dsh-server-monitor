@@ -330,3 +330,70 @@ test('窗口未走完时覆盖率按已过时长算，不应虚低', async () =>
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+// ---------------- 采集中断检测 ----------------
+
+const { analyzeSamplingGaps, BASELINE_GAP_MS, BASELINE_TOTAL_GAP_MS } = await import('../src/baseline.js')
+
+/** 造一段规律采样：从 start 起每 stepMs 一条，共 count 条。 */
+function series(start, stepMs, count) {
+  return Array.from({ length: count }, (_, i) => start + i * stepMs)
+}
+
+test('正常采样不算中断', () => {
+  const times = series(0, 60000, 100)
+  const g = analyzeSamplingGaps(times)
+  assert.equal(g.interrupted, false)
+  assert.equal(g.maxGap, 60000)
+  assert.equal(g.totalGap, 0, '正常间隔不计入累计')
+})
+
+test('单次长停超过 3 小时判为中断', () => {
+  const start = 0
+  const a = series(start, 60000, 30)                    // 前 30 分钟
+  const b = series(start + 4 * 3600000, 60000, 30)      // 4 小时后继续
+  const g = analyzeSamplingGaps([...a, ...b])
+  assert.ok(g.maxGap > BASELINE_GAP_MS, `最长间隔 ${g.maxGap} 应超过 3 小时`)
+  assert.equal(g.interrupted, true)
+})
+
+test('多次中等停用累计超过 5 小时判为中断', () => {
+  const start = 0
+  const parts = []
+  // 三次各停 2 小时，累计 6 小时
+  for (let k = 0; k < 3; k += 1) {
+    parts.push(...series(start + k * 3 * 3600000, 60000, 30))
+  }
+  const g = analyzeSamplingGaps(parts)
+  assert.ok(g.maxGap < BASELINE_GAP_MS, '单次都没超过 3 小时')
+  assert.ok(g.totalGap > BASELINE_TOTAL_GAP_MS, `累计 ${g.totalGap} 应超过 5 小时`)
+  assert.equal(g.interrupted, true)
+})
+
+test('频繁重启不算中断（中位数识别正常间隔）', () => {
+  // 每 1 分钟采一次，中间插入 20 次 2 分钟的间隔（模拟重启）
+  const parts = []
+  let t = 0
+  for (let i = 0; i < 200; i += 1) {
+    parts.push(t)
+    t += i % 10 === 0 ? 120000 : 60000   // 每 10 条插一次 2 分钟
+  }
+  const g = analyzeSamplingGaps(parts)
+  assert.equal(g.median, 60000, '中位数应是正常间隔 60 秒')
+  assert.equal(g.totalGap, 0, '2 分钟不到中位数 3 倍，不算中断')
+  assert.equal(g.interrupted, false)
+})
+
+test('数据点太少时不做判断', () => {
+  assert.equal(analyzeSamplingGaps([]).interrupted, false)
+  assert.equal(analyzeSamplingGaps([1]).interrupted, false)
+  assert.equal(analyzeSamplingGaps([1, 2]).interrupted, false)
+})
+
+test('阈值可覆盖', () => {
+  const a = series(0, 60000, 30)
+  const b = series(2 * 3600000, 60000, 30)   // 停 2 小时
+  const times = [...a, ...b]
+  assert.equal(analyzeSamplingGaps(times).interrupted, false, '默认 3 小时阈值下不算')
+  assert.equal(analyzeSamplingGaps(times, { maxGapMs: 3600000 }).interrupted, true, '阈值降到 1 小时就触发')
+})

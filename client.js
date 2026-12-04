@@ -24,7 +24,6 @@ window.__ModuleLoader__.load({
       stale: '数据已 {min} 分钟未更新',
       error: '采集错误：{msg}',
       overview: '实时概览',
-      overview: 'Overview',
       cpu: 'CPU',
       mem: '内存',
       gpu: 'GPU',
@@ -33,7 +32,12 @@ window.__ModuleLoader__.load({
       load: '负载',
       iowait: 'IO 等待',
       avail: '可用',
-      swap: 'Swap',
+      avail: '可用',
+      memTotal: '总量',
+      swapLabel: 'Swap',
+      cards: '卡',
+      gpuNone: '无可用 GPU',
+      util: '利用率',
       retrans: 'TCP 重传',
       cores: '核',
       topTitle: '资源占用 TOP',
@@ -76,6 +80,9 @@ window.__ModuleLoader__.load({
       baselineAppliedAt: '于 {when} 应用了 {n} 项',
       baselineDismissed: '基线已忽略',
       baselineRestart: '重新采集',
+      baselineRestartConfirm: '确认重新采集',
+      cancel: '取消',
+      baselineRestartWarn: '会清空当前 24 小时进度，重新计时',
       baselineRestarting: '正在重新采集…',
       baselineChanged: '{n} 项与当前不同',
       baselineProgress: '已采集 {done} / {total} 小时（{pct}%）',
@@ -123,7 +130,13 @@ window.__ModuleLoader__.load({
       net: 'Network',
       load: 'Load',
       iowait: 'IO wait',
+      overview: 'Overview',
       avail: 'available',
+      memTotal: 'total',
+      swapLabel: 'Swap',
+      cards: 'card(s)',
+      gpuNone: 'No usable GPU',
+      util: 'util',
       swap: 'Swap',
       retrans: 'TCP retrans',
       cores: 'cores',
@@ -166,6 +179,9 @@ window.__ModuleLoader__.load({
       baselineAppliedAt: '{n} thresholds applied at {when}',
       baselineDismissed: 'Baseline dismissed',
       baselineRestart: 'Recollect',
+      baselineRestartConfirm: 'Confirm restart',
+      cancel: 'Cancel',
+      baselineRestartWarn: 'Clears the current 24-hour progress and starts over',
       baselineRestarting: 'Restarting baseline…',
       baselineChanged: '{n} differ from current',
       baselineProgress: '{done} / {total} hours collected ({pct}%)',
@@ -445,7 +461,7 @@ window.__ModuleLoader__.load({
             },
             onClick: (e) => { e.stopPropagation(); toggle() },
             title: open ? t('collapse') : t('expand'),
-          }, open ? '▾ ' + t('collapse') : '▸ ' + t('expand')),
+          }, open ? '● ' + t('collapse') : '○ ' + t('expand')),
         ),
         extra ? h('div', { style: { ...S.small, marginTop: '-6px' } }, extra) : null,
         open ? children : null,
@@ -583,6 +599,7 @@ window.__ModuleLoader__.load({
       const [data, setData] = React.useState(null)
       const [status, setStatus] = React.useState('')
       const [busy, setBusy] = React.useState(false)
+      const [confirmRestart, setConfirmRestart] = React.useState(false)
       // 本次会话里已经应用过的指标，用于把行标成「✓ 已应用」。
       // 从后端 appliedKeys 初始化，重新采集后由后端清空。
       const [appliedKeys, setAppliedKeys] = React.useState(new Set())
@@ -643,7 +660,8 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const restart = async () => {
+      const doRestart = async () => {
+        setConfirmRestart(false)
         setStatus(t('baselineRestarting'))
         try {
           await call('/baseline/restart')
@@ -653,17 +671,30 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const restartBtn = h('button', {
-        style: { ...S.btn, padding: '3px 10px' },
-        disabled: busy,
-        onClick: restart,
-      }, t('baselineRestart'))
+      // 重新采集会丢掉当前进度，必须二次确认：
+      // 第一次点击只进入确认态，第二次才真正执行。
+      const restartBtn = confirmRestart
+        ? h('span', { style: { display: 'inline-flex', gap: '6px' } },
+          h('button', {
+            style: { ...S.btn, padding: '3px 10px', borderColor: '#d64545', color: '#d64545', fontWeight: 600 },
+            disabled: busy,
+            onClick: doRestart,
+          }, t('baselineRestartConfirm')),
+          h('button', {
+            style: { ...S.btn, padding: '3px 10px' },
+            onClick: () => setConfirmRestart(false),
+          }, t('cancel')))
+        : h('button', {
+          style: { ...S.btn, padding: '3px 10px' },
+          disabled: busy,
+          onClick: () => setConfirmRestart(true),
+        }, t('baselineRestart'))
 
       // dismissed：只留一行入口，点一下重新开始采集
       if (state === 'dismissed') {
         return h('div', {
           style: { ...S.small, cursor: 'pointer', opacity: 0.6, display: 'flex', gap: '6px', alignItems: 'center' },
-          onClick: restart,
+          onClick: () => setConfirmRestart(true),
         }, t('baselineDismissed'), h('span', { style: { textDecoration: 'underline' } }, t('baselineRestart')))
       }
 
@@ -712,6 +743,13 @@ window.__ModuleLoader__.load({
           })),
           remainH > 0 ? h('div', { style: S.small }, t('baselineEta', { h: remainH.toFixed(1), eta })) : null,
           res.reason && remainH <= 0 ? h('div', { style: S.notice }, res.reason) : null,
+          // 采集过程中始终给一个出口：用户可能换了机器负载模式，想重来一次。
+          // 之前只在「覆盖率不足」时显示，正常采集时想重来只能等满 24 小时。
+          h('div', { style: { display: 'flex', gap: '8px', marginTop: '4px', alignItems: 'center' } },
+            restartBtn,
+            confirmRestart
+              ? h('span', { style: S.small }, t('baselineRestartWarn'))
+              : null),
           status ? h('div', { style: S.small }, status) : null,
         )
       }
@@ -972,6 +1010,15 @@ window.__ModuleLoader__.load({
       const mem = rec.mem || {}
       const tcp = rec.net?.tcp || {}
       const gpus = rec.gpu || []
+
+      // GPU 概览卡：全部卡合计。
+      // 利用率按卡数取平均（每张卡各自 0-100%，加起来没有意义）；
+      // 显存按「已用总量 / 总量」算，而不是把百分比相加。
+      const gpuUtilAvg = gpus.length
+        ? gpus.reduce((sum, g) => sum + (Number(g.util_pct) || 0), 0) / gpus.length
+        : null
+      const gpuMemTotal = gpus.reduce((sum, g) => sum + (Number(g.mem_total_mb) || 0), 0)
+      const gpuMemUsed = gpus.reduce((sum, g) => sum + (Number(g.mem_used_mb) || 0), 0)
       const intervalSec = data.interval_seconds || 60
       const ageMin = rec.ts_ms ? (Date.now() - rec.ts_ms) / 60000 : null
       const stale = ageMin !== null && ageMin > (intervalSec * 3) / 60
@@ -1028,16 +1075,23 @@ window.__ModuleLoader__.load({
               label: t('cpu'), value: fmt(cpu.util, 1), unit: '%', pct: cpu.util,
               detail: `${t('iowait')} ${fmt(cpu.iowait, 1)}% · ${t('load')} ${fmt(rec.load?.load1, 2)}`,
             }),
+            // GPU 利用率单独一张卡：下面那排是逐卡显存，这里看的是「卡整体忙不忙」，
+            // 两者口径不同，所以各占一张，不合并。
             h(Card, {
-              label: t('mem'), value: fmt(mem.used_pct, 1), unit: '%', pct: mem.used_pct,
-              detail: `${t('avail')} ${fmt((mem.avail || 0) / 2 ** 30, 0)} GiB`
-                + (mem.swap_used_pct !== null && mem.swap_used_pct !== undefined
-                  ? ` · ${t('swap')} ${fmt(mem.swap_used_pct, 0)}%` : ''),
+              label: t('gpu'),
+              value: gpus.length ? fmt(gpuUtilAvg, 0) : '—',
+              unit: gpus.length ? '%' : '',
+              pct: gpus.length ? gpuUtilAvg : null,
+              detail: gpus.length
+                ? `${gpus.length} ${t('cards')} · ${t('mem')} ${fmt(gpuMemUsed / 1024, 0)}/${fmt(gpuMemTotal / 1024, 0)} GiB`
+                : t('gpuNone'),
             }),
             h(Card, {
-              label: t('net'), value: fmt(tcp.retrans_pct, 2), unit: '%',
-              pct: tcp.retrans_pct ? Math.min(100, tcp.retrans_pct * 20) : 0,
-              detail: `${t('retrans')} · ${tcp.curr_estab ?? '—'} conn`,
+              label: t('mem'), value: fmt(mem.used_pct, 1), unit: '%', pct: mem.used_pct,
+              detail: `${t('memTotal')} ${fmt((mem.total || 0) / 2 ** 30, 0)} GiB`
+                + ` · ${t('avail')} ${fmt((mem.avail || 0) / 2 ** 30, 0)} GiB`
+                + (mem.swap_used_pct !== null && mem.swap_used_pct !== undefined
+                  ? ` · ${t('swapLabel')} ${fmt(mem.swap_used_pct, 0)}%` : ''),
             }),
             h(DiskCard, { disks: rec.disks || [], t }),
           ),
@@ -1048,7 +1102,7 @@ window.__ModuleLoader__.load({
               label: `GPU ${g.index}`,
               value: fmt(g.mem_used_pct, 1), unit: '%',
               pct: g.mem_used_pct,
-              detail: `util ${fmt(g.util_pct, 0)}% · ${fmt(g.temp_c, 0)}°C · ${fmt(g.power_w, 0)}W`,
+              detail: `${t('util')} ${fmt(g.util_pct, 0)}% · ${fmt(g.temp_c, 0)}°C · ${fmt(g.power_w, 0)}W`,
             }))),
           ) : null,
         ),

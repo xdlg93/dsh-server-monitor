@@ -18,9 +18,10 @@ import z from '@deepseek-ai/schemastery'
 import { Sampler } from './src/sampler.js'
 import { probeCapabilities } from './src/collector.js'
 import { buildTrend } from './src/trend.js'
-import { computeBaseline, RULES as BASELINE_RULES } from './src/baseline.js'
+import { computeBaseline, analyzeSamplingGaps, RULES as BASELINE_RULES } from './src/baseline.js'
 import * as A from './src/alert.js'
 import { adaptiveThresholds, describeAdaptive } from './src/adaptive.js'
+import { localDay } from './src/day.js'
 
 export const name = 'dsh-server-monitor'
 
@@ -215,6 +216,62 @@ export async function apply(ctx, config) {
     st.baseline = bs
     await A.saveState(dataDir, st)
     return bs
+  }
+
+  /**
+   * 插件启动时检查采集中断，必要时重置基线起点。
+   *
+   * 插件停用（或被 HMR 重载）时定时器销毁、采集停止，但基线窗口起点留在
+   * state.json 里。重新启用后那段空档补不回来，覆盖率永远不够，基线会一直
+   * 卡在 collecting。
+   *
+   * 单次超过 3 小时、或多次累计超过 5 小时就算中断过，
+   * 把 startAt 重置为现在，重新采 24 小时。
+   * 只做一次，重置后写回 state.json，不会每次启动都重置。
+   */
+  async function resetBaselineIfInterrupted() {
+    const st = await A.loadState(dataDir)
+    const bs = st.baseline
+    if (!bs || !bs.startAt) return null
+    if (bs.status === 'applied' || bs.status === 'dismissed') return null
+
+    const times = []
+    try {
+      const dir = join(dataDir, 'metrics')
+      const files = (await readdir(dir)).filter((f) => f.startsWith('metrics-') && f.endsWith('.jsonl')).sort()
+      for (const f of files) {
+        const raw = await readFile(join(dir, f), 'utf8')
+        for (const line of raw.split('\n')) {
+          if (!line.trim()) continue
+          try {
+            const t = JSON.parse(line).ts_ms
+            if (Number.isFinite(t) && t >= bs.startAt) times.push(t)
+          } catch {
+            // 坏行跳过
+          }
+        }
+      }
+    } catch {
+      return null
+    }
+    if (times.length < 2) return null
+
+    const gaps = analyzeSamplingGaps(times)
+    if (!gaps.interrupted) return null
+
+    // 中断过：从现在重新计时，并记一条日志方便回溯
+    await updateBaseline((s2) => {
+      s2.startAt = Date.now()
+      s2.status = 'collecting'
+      s2.result = null
+      s2.appliedAt = null
+      s2.appliedKeys = null
+      s2.lastComputedAt = null
+    })
+    await A.appendLog(dataDir,
+      `${new Date().toISOString()}  BASELINE-AUTO-RESTART  检测到采集中断`
+      + `（最长 ${Math.round(gaps.maxGap / 60000)} 分钟，累计 ${Math.round(gaps.totalGap / 60000)} 分钟），已重新计时`)
+    return gaps
   }
 
   /**
@@ -430,7 +487,8 @@ export async function apply(ctx, config) {
 
         // 每日上限
         const limit = Number(cfg.alert.daily_limit ?? 0)
-        const today = new Date().toISOString().slice(0, 10)
+        // 每日上限按本地日期算：用 UTC 日期会在东八区跨日时提前或延后重置额度
+        const today = localDay()
         const sentToday = (state.push_log || []).filter(
           (p) => p.day === today && p.status === 'sent',
         ).length
@@ -494,7 +552,12 @@ export async function apply(ctx, config) {
   // 启动后先跑一次，之后按 interval 循环
   ctx.effect(() => {
     const dispose = ctx.timer.interval(() => { tick() }, intervalSec * 1000)
-    setTimeout(() => { tick() }, 1500)
+    // 启动时先检查上次是否中断过采集，必要时重置基线起点
+    setTimeout(() => {
+      resetBaselineIfInterrupted()
+        .catch((e) => ctx.logger?.warn?.('dsh-server-monitor: 基线中断检查失败 %s', String(e?.message || e)))
+        .finally(() => { tick() })
+    }, 1500)
     return dispose
   }, 'dsh-server-monitor: collect loop')
 
