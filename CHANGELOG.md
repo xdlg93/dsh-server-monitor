@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.8
+
+- Accept DSH 0.3.0-rc.1: widen `engines.dsh` so the bundle loads on the 0.3 line.
+
+
 版本号遵循语义化版本。
 
 ## 0.0.7 — 2026-12-04
