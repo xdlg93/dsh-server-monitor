@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.0.10
+
+### 修复
+
+- **兼容 DSH 0.4.0-rc.1**：DSH 0.4 把官方 timer 服务从 `timer` 迁移到 `std:timer`
+  （见 DSH 升级指南 `cordis-std-timer`），注入 `timer` 的插件不再激活。本插件此前
+  `inject` 里有 `timer` 并在采集循环调用 `ctx.timer.interval()`，升级后插件完全不会加载
+  （看板、路由、Agent 工具都不可用）。采集循环改用标准 `setInterval`，并在
+  `ctx.effect` 的清理函数里 `clearInterval`，插件卸载时照常停止；`inject` 只保留
+  `webServer` 与 `tools`。不再依赖 DSH 的 timer 服务命名。
+
+### 验证
+
+- 在 DSH 0.4.0-rc.1 的真实 cordis Context 里只提供 `webServer` 与 `tools`（不提供 timer），
+  插件正常激活并注册 11 条路由与 2 个 Agent 工具；逐个请求路由，无 5xx。
+- 84 项测试全部通过。
+- `engines.dsh` 范围（`>=0.2.3-alpha.2 <0.5.0-0`）本身已覆盖 0.4.0-rc.1，无需改动声明。
+
 ## 0.0.9
 
 ### 变更

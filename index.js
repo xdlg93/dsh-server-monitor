@@ -25,7 +25,7 @@ import { localDay } from './src/day.js'
 
 export const name = 'dsh-server-monitor'
 
-export const inject = ['webServer', 'tools', 'timer']
+export const inject = ['webServer', 'tools']
 
 export const Config = z.object({
   dataDir: z.string().default(''),
@@ -551,14 +551,14 @@ export async function apply(ctx, config) {
 
   // 启动后先跑一次，之后按 interval 循环
   ctx.effect(() => {
-    const dispose = ctx.timer.interval(() => { tick() }, intervalSec * 1000)
+    const timer = setInterval(() => { tick() }, intervalSec * 1000)
     // 启动时先检查上次是否中断过采集，必要时重置基线起点
     setTimeout(() => {
       resetBaselineIfInterrupted()
         .catch((e) => ctx.logger?.warn?.('dsh-server-monitor: 基线中断检查失败 %s', String(e?.message || e)))
         .finally(() => { tick() })
     }, 1500)
-    return dispose
+    return () => clearInterval(timer)
   }, 'dsh-server-monitor: collect loop')
 
   // ------------------------------------------------------------------
